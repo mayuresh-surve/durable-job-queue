@@ -6,9 +6,11 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import java.net.URI;
 import java.util.UUID;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 import tools.jackson.databind.JsonNode;
@@ -33,9 +35,14 @@ class JobController {
         this.jobs = jobs;
     }
 
+    /** 201 for a new job; 200 with the existing job when the Idempotency-Key was seen before with the same payload. */
     @PostMapping
-    ResponseEntity<EnqueueResponse> enqueue(@Valid @RequestBody EnqueueRequest request) {
-        UUID id = jobs.enqueue(request.type(), request.payload());
-        return ResponseEntity.created(URI.create("/jobs/" + id)).body(new EnqueueResponse(id, "queued"));
+    ResponseEntity<EnqueueResponse> enqueue(
+            @RequestHeader(name = "Idempotency-Key", required = false) @Size(min = 1, max = 200) String idempotencyKey,
+            @Valid @RequestBody EnqueueRequest request) {
+        JobQueue.Enqueued job = jobs.enqueue(request.type(), request.payload(), idempotencyKey);
+        return ResponseEntity.status(job.created() ? HttpStatus.CREATED : HttpStatus.OK)
+                .location(URI.create("/jobs/" + job.id()))
+                .body(new EnqueueResponse(job.id(), job.status()));
     }
 }

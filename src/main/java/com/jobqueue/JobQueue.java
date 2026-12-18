@@ -20,27 +20,63 @@ public class JobQueue {
 
     static final int MAX_PAYLOAD_BYTES = 2 * 1024 * 1024; // design.md §9
 
+    // jsonb sorts keys and drops whitespace, so its text form is a canonical payload: {"a":1,"b":2} and {"b":2,"a":1} hash the same.
+    private static final String PAYLOAD_HASH = "encode(sha256(CAST(:payload AS jsonb)::text::bytea), 'hex')";
+
+    public record Enqueued(UUID id, String status, boolean created) {
+    }
+
     private final JdbcClient jdbc;
 
     JobQueue(JdbcClient jdbc) {
         this.jdbc = jdbc;
     }
 
+    /**
+     * Enqueues a job. With an idempotency key (design.md §8), a repeat of the same type, key and
+     * payload returns the existing job instead of a new one; the same key with a different
+     * payload throws {@link IdempotencyKeyConflictException}.
+     */
     @Transactional
-    public UUID enqueue(String type, JsonNode payload) {
+    public Enqueued enqueue(String type, JsonNode payload, String idempotencyKey) {
         String json = payload.toString();
         // shortcut: checked after the body is parsed, so a huge request still costs memory; add a body-size limit at the proxy or servlet filter before production
         if (json.getBytes(UTF_8).length > MAX_PAYLOAD_BYTES) {
             throw new PayloadTooLargeException();
         }
-        return jdbc.sql("INSERT INTO jobs (type, payload) VALUES (:type, CAST(:payload AS jsonb)) RETURNING id")
-                .param("type", type)
-                .param("payload", json)
-                .query(UUID.class)
-                .single();
+
+        // The unique index settles races: of two concurrent inserts with one key, the second waits for the first, then does nothing.
+        var inserted = jdbc.sql("""
+                        INSERT INTO jobs (type, payload, idempotency_key, payload_hash)
+                        VALUES (:type, CAST(:payload AS jsonb), :key, %s)
+                        ON CONFLICT (type, idempotency_key) DO NOTHING
+                        RETURNING id""".formatted(PAYLOAD_HASH))
+                .param("type", type).param("payload", json).param("key", idempotencyKey)
+                .query(UUID.class).optional();
+        if (inserted.isPresent()) {
+            return new Enqueued(inserted.get(), "queued", true);
+        }
+
+        // A separate statement gets a fresh snapshot (READ COMMITTED), so it sees the row the winning insert committed.
+        // shortcut: under REPEATABLE READ or SERIALIZABLE a caller's snapshot may predate that row and this finds nothing; fine while callers use the default isolation
+        record Existing(UUID id, String status, boolean samePayload) {
+        }
+        Existing existing = jdbc.sql("""
+                        SELECT id, status, payload_hash = %s AS same_payload
+                        FROM jobs WHERE type = :type AND idempotency_key = :key""".formatted(PAYLOAD_HASH))
+                .param("type", type).param("payload", json).param("key", idempotencyKey)
+                .query(Existing.class).single();
+        if (!existing.samePayload()) {
+            throw new IdempotencyKeyConflictException();
+        }
+        return new Enqueued(existing.id(), existing.status(), false);
     }
 
     @ResponseStatus(value = HttpStatus.CONTENT_TOO_LARGE, reason = "payload is larger than 2 MB; store it elsewhere and enqueue a reference")
     public static class PayloadTooLargeException extends RuntimeException {
+    }
+
+    @ResponseStatus(value = HttpStatus.CONFLICT, reason = "idempotency key was already used with a different payload")
+    public static class IdempotencyKeyConflictException extends RuntimeException {
     }
 }
