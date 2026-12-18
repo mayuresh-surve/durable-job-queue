@@ -32,6 +32,66 @@ class JobControllerTest {
         return mvc.post().uri("/jobs").contentType(MediaType.APPLICATION_JSON).content(body).exchange();
     }
 
+    private MvcTestResult post(String key, String body) {
+        return mvc.post().uri("/jobs").header("Idempotency-Key", key)
+                .contentType(MediaType.APPLICATION_JSON).content(body).exchange();
+    }
+
+    private int jobCount() {
+        return jdbc.queryForObject("SELECT count(*) FROM jobs", Integer.class);
+    }
+
+    @Test
+    void repeatedKeyReturnsTheExistingJobAndCreatesOneRow() {
+        String body = """
+                {"type": "send-email", "payload": {"to": "a@example.com", "order": 42}}""";
+        MvcTestResult first = post("order-42", body);
+        MvcTestResult second = post("order-42", body);
+
+        assertThat(first).hasStatus(HttpStatus.CREATED);
+        assertThat(second).hasStatus(HttpStatus.OK);
+        assertThat(second.getResponse().getHeader("Location")).isEqualTo(first.getResponse().getHeader("Location"));
+        assertThat(jobCount()).isEqualTo(1);
+    }
+
+    @Test
+    void repeatWithKeysInAnotherOrderCountsAsTheSamePayload() {
+        post("order-42", """
+                {"type": "send-email", "payload": {"to": "a@example.com", "order": 42}}""");
+        assertThat(post("order-42", """
+                {"type": "send-email", "payload": {"order": 42,   "to": "a@example.com"}}"""))
+                .hasStatus(HttpStatus.OK);
+        assertThat(jobCount()).isEqualTo(1);
+    }
+
+    @Test
+    void sameKeyWithADifferentPayloadReturns409AndKeepsTheOriginal() {
+        post("order-42", """
+                {"type": "send-email", "payload": {"to": "a@example.com"}}""");
+        assertThat(post("order-42", """
+                {"type": "send-email", "payload": {"to": "b@example.com"}}"""))
+                .hasStatus(HttpStatus.CONFLICT);
+        assertThat(jdbc.queryForObject("SELECT payload->>'to' FROM jobs", String.class)).isEqualTo("a@example.com");
+    }
+
+    @Test
+    void requestsWithoutAKeyAlwaysCreateNewJobs() {
+        String body = """
+                {"type": "send-email", "payload": {}}""";
+        assertThat(post(body)).hasStatus(HttpStatus.CREATED);
+        assertThat(post(body)).hasStatus(HttpStatus.CREATED);
+        assertThat(jobCount()).isEqualTo(2);
+    }
+
+    @Test
+    void emptyOrOverlongKeyReturns400() {
+        String body = """
+                {"type": "send-email", "payload": {}}""";
+        assertThat(post("", body)).hasStatus(HttpStatus.BAD_REQUEST);
+        assertThat(post("k".repeat(201), body)).hasStatus(HttpStatus.BAD_REQUEST);
+        assertThat(jobCount()).isZero();
+    }
+
     @Test
     void validRequestReturns201WithJobIdAndStoresAQueuedJob() {
         MvcTestResult result = post("""
