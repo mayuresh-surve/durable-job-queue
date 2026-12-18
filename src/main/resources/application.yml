@@ -7,6 +7,9 @@ spring:
     password: ${DB_PASSWORD:jobqueue}
     hikari:
       maximum-pool-size: 10   # design.md §11
+  mvc:
+    problemdetails:
+      enabled: true   # error responses use the RFC 9457 JSON format
 
 management:
   endpoints:
