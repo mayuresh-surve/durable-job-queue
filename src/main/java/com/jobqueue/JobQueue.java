@@ -2,9 +2,12 @@ package com.jobqueue;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
+import java.time.Duration;
 import java.time.OffsetDateTime;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
@@ -42,10 +45,63 @@ public class JobQueue {
                 .optional();
     }
 
-    private final JdbcClient jdbc;
+    /** A job a worker now holds. claimToken fences every later write about it (design.md §6). */
+    public record ClaimedJob(UUID id, String type, String payload, UUID claimToken, int attempts, int maxAttempts,
+                             OffsetDateTime leaseExpiresAt) {
+    }
 
-    JobQueue(JdbcClient jdbc) {
+    private final JdbcClient jdbc;
+    private final Duration lease;
+
+    JobQueue(JdbcClient jdbc, @Value("${jobqueue.lease}") Duration lease) {
         this.jdbc = jdbc;
+        this.lease = lease;
+    }
+
+    /**
+     * Claims up to {@code batchSize} due jobs for {@code workerId} in one short transaction (design.md §4).
+     * Concurrent callers never receive the same job: each row is locked by exactly one of them.
+     *
+     * <pre>
+     * WITH next AS (                         -- a CTE that locks rows runs exactly once, so LIMIT holds
+     *   SELECT id FROM jobs
+     *   WHERE status = 'queued'              -- only waiting jobs
+     *     AND run_at <= now()                -- not scheduled or backing off into the future
+     *   ORDER BY run_at                      -- oldest due first (FIFO-ish, no ordering promise)
+     *   LIMIT :batch                         -- at most this many per call
+     *   FOR UPDATE                           -- row-lock what we pick until this transaction commits
+     *   SKIP LOCKED                          -- rows another claimer has locked are skipped, not waited on
+     * )
+     * UPDATE jobs j SET status = 'running', claim_token = gen_random_uuid(), ...   -- new token per row
+     * FROM next WHERE j.id = next.id
+     * RETURNING ...                          -- the claimed rows, in the same round trip
+     * </pre>
+     */
+    @Transactional
+    public List<ClaimedJob> claim(String workerId, int batchSize) {
+        return jdbc.sql("""
+                        WITH next AS (
+                            SELECT id FROM jobs
+                            WHERE status = 'queued' AND run_at <= now()
+                            ORDER BY run_at
+                            LIMIT :batch
+                            FOR UPDATE SKIP LOCKED
+                        )
+                        UPDATE jobs j SET
+                            status = 'running',
+                            claim_token = gen_random_uuid(),
+                            locked_by = :worker,
+                            lease_expires_at = now() + :leaseMillis * interval '1 millisecond',
+                            attempts = j.attempts + 1,
+                            updated_at = now()
+                        FROM next WHERE j.id = next.id
+                        RETURNING j.id, j.type, j.payload::text AS payload, j.claim_token, j.attempts, j.max_attempts,
+                                  j.lease_expires_at""")
+                .param("batch", batchSize)
+                .param("worker", workerId)
+                .param("leaseMillis", lease.toMillis())
+                .query(ClaimedJob.class)
+                .list();
     }
 
     /**
