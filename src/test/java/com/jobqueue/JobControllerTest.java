@@ -42,6 +42,36 @@ class JobControllerTest {
     }
 
     @Test
+    void getReturnsStatusAttemptsAndLastError() {
+        String location = post("""
+                {"type": "send-email", "payload": {"to": "a@example.com"}}""").getResponse().getHeader("Location");
+        String id = location.substring("/jobs/".length());
+        // Simulate one failed attempt, as the worker will do in JQ-12.
+        jdbc.update("UPDATE jobs SET attempts = 1, last_error = 'SMTP timeout' WHERE id = ?", UUID.fromString(id));
+
+        MvcTestResult result = mvc.get().uri(location).exchange();
+
+        assertThat(result).hasStatus(HttpStatus.OK);
+        assertThat(result).bodyJson().extractingPath("$.id").isEqualTo(id);
+        assertThat(result).bodyJson().extractingPath("$.status").isEqualTo("queued");
+        assertThat(result).bodyJson().extractingPath("$.attempts").isEqualTo(1);
+        assertThat(result).bodyJson().extractingPath("$.maxAttempts").isEqualTo(4);
+        assertThat(result).bodyJson().extractingPath("$.lastError").isEqualTo("SMTP timeout");
+        assertThat(result).bodyJson().extractingPath("$.runAt").asString().isNotBlank();
+        assertThat(result).bodyJson().doesNotHavePath("$.payload");
+    }
+
+    @Test
+    void getUnknownJobReturns404() {
+        assertThat(mvc.get().uri("/jobs/" + UUID.randomUUID()).exchange()).hasStatus(HttpStatus.NOT_FOUND);
+    }
+
+    @Test
+    void getWithMalformedIdReturns400() {
+        assertThat(mvc.get().uri("/jobs/not-a-uuid").exchange()).hasStatus(HttpStatus.BAD_REQUEST);
+    }
+
+    @Test
     void repeatedKeyReturnsTheExistingJobAndCreatesOneRow() {
         String body = """
                 {"type": "send-email", "payload": {"to": "a@example.com", "order": 42}}""";

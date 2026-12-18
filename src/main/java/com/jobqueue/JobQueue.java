@@ -2,6 +2,8 @@ package com.jobqueue;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 
+import java.time.OffsetDateTime;
+import java.util.Optional;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -24,6 +26,20 @@ public class JobQueue {
     private static final String PAYLOAD_HASH = "encode(sha256(CAST(:payload AS jsonb)::text::bytea), 'hex')";
 
     public record Enqueued(UUID id, String status, boolean created) {
+    }
+
+    /** What a client may see about a job. The payload is left out: it can be up to 2 MB. */
+    public record JobStatus(UUID id, String type, String status, int attempts, int maxAttempts, String lastError,
+                            OffsetDateTime runAt, OffsetDateTime createdAt, OffsetDateTime updatedAt) {
+    }
+
+    public Optional<JobStatus> find(UUID id) {
+        return jdbc.sql("""
+                        SELECT id, type, status, attempts, max_attempts, last_error, run_at, created_at, updated_at
+                        FROM jobs WHERE id = :id""")
+                .param("id", id)
+                .query(JobStatus.class)
+                .optional();
     }
 
     private final JdbcClient jdbc;

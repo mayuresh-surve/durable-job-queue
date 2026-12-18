@@ -8,6 +8,8 @@ import java.net.URI;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
@@ -44,5 +46,11 @@ class JobController {
         return ResponseEntity.status(job.created() ? HttpStatus.CREATED : HttpStatus.OK)
                 .location(URI.create("/jobs/" + job.id()))
                 .body(new EnqueueResponse(job.id(), job.status()));
+    }
+
+    /** 404 for an unknown id; a malformed id is a 400 from Spring's UUID conversion. */
+    @GetMapping("/{id}")
+    ResponseEntity<JobQueue.JobStatus> status(@PathVariable UUID id) {
+        return ResponseEntity.of(jobs.find(id));
     }
 }
