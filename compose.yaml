@@ -7,7 +7,7 @@ services:
       POSTGRES_USER: jobqueue
       POSTGRES_PASSWORD: jobqueue
     ports:
-      - "5432:5432"
+      - "${PG_PORT:-5432}:5432"   # override if 5432 is taken on your machine
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -23,7 +23,7 @@ services:
       DB_USER: jobqueue
       DB_PASSWORD: jobqueue
     ports:
-      - "8080:8080"
+      - "${APP_PORT:-8080}:8080"
     depends_on:
       postgres:
         condition: service_healthy

@@ -13,3 +13,5 @@ A durable job queue on PostgreSQL: `FOR UPDATE SKIP LOCKED` claims, leases with 
 docker compose up --build
 curl localhost:8080/actuator/health
 ```
+
+If ports 8080 or 5432 are taken, override them: `APP_PORT=8081 PG_PORT=5433 docker compose up --build`.
