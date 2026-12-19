@@ -13,6 +13,10 @@ spring:
 
 jobqueue:
   lease: 30s   # design.md §5
+  worker:
+    enabled: true
+    threads: 50          # design.md §11
+    poll-interval: 5s    # sleep when the queue is empty (design.md §4)
 
 management:
   endpoints:

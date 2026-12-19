@@ -1,0 +1,110 @@
+package com.jobqueue;
+
+import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.assertj.core.api.Assertions.assertThat;
+
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Import;
+import org.springframework.jdbc.core.JdbcTemplate;
+import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.json.JsonMapper;
+
+/** One worker thread, so jobs run in the order they were enqueued and each test can wait on the next result. */
+@SpringBootTest(properties = {
+        "jobqueue.worker.enabled=true",
+        "jobqueue.worker.threads=1",
+        "jobqueue.worker.poll-interval=50ms"})
+@Import({TestcontainersConfiguration.class, WorkerTest.Handlers.class})
+class WorkerTest {
+
+    record Ran(UUID jobId, JsonNode payload) {
+    }
+
+    @TestConfiguration(proxyBeanMethods = false)
+    static class Handlers {
+        static final BlockingQueue<Ran> ran = new LinkedBlockingQueue<>();
+
+        @Bean
+        JobHandler recordingHandler() {
+            return new JobHandler() {
+                public String type() {
+                    return "test-record";
+                }
+
+                public void handle(UUID jobId, JsonNode payload) {
+                    ran.add(new Ran(jobId, payload));
+                }
+            };
+        }
+
+        @Bean
+        JobHandler failingHandler() {
+            return new JobHandler() {
+                public String type() {
+                    return "test-fail";
+                }
+
+                public void handle(UUID jobId, JsonNode payload) {
+                    throw new IllegalStateException("boom");
+                }
+            };
+        }
+    }
+
+    @Autowired
+    JobQueue jobQueue;
+
+    @Autowired
+    JdbcTemplate jdbc;
+
+    private final JsonMapper json = new JsonMapper();
+
+    @AfterEach
+    void cleanUp() {
+        Handlers.ran.clear();
+        jdbc.update("DELETE FROM jobs");
+    }
+
+    private UUID enqueue(String type, String payload) {
+        return jobQueue.enqueue(type, json.readTree(payload), null).id();
+    }
+
+    @Test
+    void sampleHandlerRunsEndToEnd() throws Exception {
+        UUID id = enqueue("test-record", "{\"to\": \"a@example.com\"}");
+
+        Ran ran = Handlers.ran.poll(5, SECONDS);
+
+        assertThat(ran).as("handler ran within 5 s").isNotNull();
+        assertThat(ran.jobId()).isEqualTo(id);
+        assertThat(ran.payload().get("to").asString()).isEqualTo("a@example.com");
+        Map<String, Object> row = jdbc.queryForMap("SELECT status, attempts, locked_by FROM jobs WHERE id = ?", id);
+        assertThat(row).containsEntry("status", "running").containsEntry("attempts", 1);
+        assertThat((String) row.get("locked_by")).startsWith("worker-");
+    }
+
+    @Test
+    void aFailingHandlerDoesNotStopTheWorker() throws Exception {
+        enqueue("test-fail", "{}");
+        UUID next = enqueue("test-record", "{}");
+
+        assertThat(Handlers.ran.poll(5, SECONDS)).extracting(Ran::jobId).isEqualTo(next);
+    }
+
+    @Test
+    void aJobWithNoHandlerDoesNotStopTheWorker() throws Exception {
+        enqueue("nobody-handles-this", "{}");
+        UUID next = enqueue("test-record", "{}");
+
+        assertThat(Handlers.ran.poll(5, SECONDS)).extracting(Ran::jobId).isEqualTo(next);
+    }
+}
