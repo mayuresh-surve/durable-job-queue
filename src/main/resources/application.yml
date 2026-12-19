@@ -11,6 +11,9 @@ spring:
     problemdetails:
       enabled: true   # error responses use the RFC 9457 JSON format
 
+jobqueue:
+  lease: 30s   # design.md §5
+
 management:
   endpoints:
     web:
