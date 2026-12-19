@@ -25,6 +25,7 @@ public class JobQueue {
 
     static final int MAX_PAYLOAD_BYTES = 2 * 1024 * 1024; // design.md §9
     static final int MAX_ERROR_CHARS = 2000; // keeps a huge exception message out of the row
+    static final String NOTIFY_CHANNEL = "jobs";
 
     // jsonb sorts keys and drops whitespace, so its text form is a canonical payload: {"a":1,"b":2} and {"b":2,"a":1} hash the same.
     private static final String PAYLOAD_HASH = "encode(sha256(CAST(:payload AS jsonb)::text::bytea), 'hex')";
@@ -127,6 +128,9 @@ public class JobQueue {
                 .param("type", type).param("payload", json).param("key", idempotencyKey)
                 .query(UUID.class).optional();
         if (inserted.isPresent()) {
+            // Doorbell for idle workers (design.md §4). Postgres delivers it only when this transaction commits,
+            // so no worker wakes for a job it cannot see yet; a rolled-back enqueue sends nothing.
+            jdbc.sql("NOTIFY " + NOTIFY_CHANNEL).update();
             return new Enqueued(inserted.get(), "queued", true);
         }
 
