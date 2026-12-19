@@ -87,17 +87,32 @@ class WorkerTest {
         assertThat(ran).as("handler ran within 5 s").isNotNull();
         assertThat(ran.jobId()).isEqualTo(id);
         assertThat(ran.payload().get("to").asString()).isEqualTo("a@example.com");
-        Map<String, Object> row = jdbc.queryForMap("SELECT status, attempts, locked_by FROM jobs WHERE id = ?", id);
-        assertThat(row).containsEntry("status", "running").containsEntry("attempts", 1);
+        Map<String, Object> row = awaitRow(id, "status = 'completed'");
+        assertThat(row).containsEntry("attempts", 1);
         assertThat((String) row.get("locked_by")).startsWith("worker-");
     }
 
     @Test
-    void aFailingHandlerDoesNotStopTheWorker() throws Exception {
-        enqueue("test-fail", "{}");
+    void aFailingHandlerRecordsItsErrorAndDoesNotStopTheWorker() throws Exception {
+        UUID failing = enqueue("test-fail", "{}");
         UUID next = enqueue("test-record", "{}");
 
         assertThat(Handlers.ran.poll(5, SECONDS)).extracting(Ran::jobId).isEqualTo(next);
+        assertThat(awaitRow(failing, "last_error IS NOT NULL").get("last_error"))
+                .isEqualTo("java.lang.IllegalStateException: boom");
+    }
+
+    /** The worker records the outcome just after the handler returns, so poll briefly for it. */
+    private Map<String, Object> awaitRow(UUID id, String condition) throws InterruptedException {
+        String sql = "SELECT * FROM jobs WHERE id = ? AND " + condition;
+        for (int i = 0; i < 100; i++) {
+            var rows = jdbc.queryForList(sql, id);
+            if (!rows.isEmpty()) {
+                return rows.getFirst();
+            }
+            Thread.sleep(50);
+        }
+        throw new AssertionError("job " + id + " never matched: " + condition);
     }
 
     @Test

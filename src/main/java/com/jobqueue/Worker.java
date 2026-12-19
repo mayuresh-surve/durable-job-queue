@@ -91,17 +91,28 @@ class Worker implements SmartLifecycle {
         }
     }
 
-    // shortcut: the job is left running whatever happens here; JQ-12 marks it completed, retried or dead
     private void run(JobQueue.ClaimedJob job) {
         JobHandler handler = handlers.get(job.type());
         if (handler == null) {
             log.error("no handler for job {} of type {}", job.id(), job.type());
+            recordOutcome(job, queue.fail(job.id(), "no handler for type " + job.type()));
             return;
         }
         try {
             handler.handle(job.id(), json.readTree(job.payload()));
         } catch (Exception e) {
             log.error("job {} of type {} failed on attempt {}", job.id(), job.type(), job.attempts(), e);
+            recordOutcome(job, queue.fail(job.id(), e.toString()));
+            return;
+        }
+        // Outside the try: if complete() itself throws (database down), the job must not be recorded as a handler failure.
+        // It stays running and the lease expiry retries it, which at-least-once allows.
+        recordOutcome(job, queue.complete(job.id()));
+    }
+
+    private static void recordOutcome(JobQueue.ClaimedJob job, boolean recorded) {
+        if (!recorded) {
+            log.warn("job {} was no longer running, so its outcome was not recorded", job.id());
         }
     }
 }

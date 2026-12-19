@@ -24,6 +24,7 @@ import tools.jackson.databind.JsonNode;
 public class JobQueue {
 
     static final int MAX_PAYLOAD_BYTES = 2 * 1024 * 1024; // design.md §9
+    static final int MAX_ERROR_CHARS = 2000; // keeps a huge exception message out of the row
 
     // jsonb sorts keys and drops whitespace, so its text form is a canonical payload: {"a":1,"b":2} and {"b":2,"a":1} hash the same.
     private static final String PAYLOAD_HASH = "encode(sha256(CAST(:payload AS jsonb)::text::bytea), 'hex')";
@@ -142,6 +143,31 @@ public class JobQueue {
             throw new IdempotencyKeyConflictException();
         }
         return new Enqueued(existing.id(), existing.status(), false);
+    }
+
+    /** running → completed. False if the job is no longer running, e.g. it was already finished; nothing is changed then. */
+    // shortcut: matches any running row, not this claim; JQ-21 adds the claim_token fence so a stale worker is rejected
+    public boolean complete(UUID jobId) {
+        return jdbc.sql("""
+                        UPDATE jobs SET status = 'completed', completed_at = now(), updated_at = now()
+                        WHERE id = :id AND status = 'running'""")
+                .param("id", jobId)
+                .update() == 1;
+    }
+
+    /**
+     * A failed attempt: running → queued, keeping the error in last_error. attempts was already counted at claim.
+     * False if the job is no longer running; nothing is changed then.
+     */
+    // shortcut: retries at once and forever; JQ-17 sets run_at with backoff, JQ-18 moves the job to dead after max_attempts
+    // shortcut: matches any running row, not this claim; JQ-21 adds the claim_token fence
+    public boolean fail(UUID jobId, String error) {
+        return jdbc.sql("""
+                        UPDATE jobs SET status = 'queued', last_error = :error, run_at = now(), updated_at = now()
+                        WHERE id = :id AND status = 'running'""")
+                .param("id", jobId)
+                .param("error", error.length() > MAX_ERROR_CHARS ? error.substring(0, MAX_ERROR_CHARS) : error)
+                .update() == 1;
     }
 
     @ResponseStatus(value = HttpStatus.CONTENT_TOO_LARGE, reason = "payload is larger than 2 MB; store it elsewhere and enqueue a reference")
