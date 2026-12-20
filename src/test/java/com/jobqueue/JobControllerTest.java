@@ -71,6 +71,68 @@ class JobControllerTest {
         assertThat(mvc.get().uri("/jobs/not-a-uuid").exchange()).hasStatus(HttpStatus.BAD_REQUEST);
     }
 
+    /** A job in {@code status} that last changed {@code minutesAgo} minutes ago, after 4 of 4 attempts. */
+    private UUID jobIn(String status, int minutesAgo) {
+        return jdbc.queryForObject("""
+                INSERT INTO jobs (type, payload, status, attempts, last_error, updated_at)
+                VALUES ('send-email', '{}', ?, 4, 'java.io.IOException: SMTP refused', now() - ? * interval '1 minute')
+                RETURNING id""", UUID.class, status, minutesAgo);
+    }
+
+    @Test
+    void deadListShowsOnlyDeadJobsNewestFirst() {
+        UUID older = jobIn("dead", 10);
+        UUID newer = jobIn("dead", 1);
+        jobIn("queued", 0);
+        jobIn("completed", 0);
+
+        MvcTestResult result = mvc.get().uri("/jobs/dead").exchange();
+
+        assertThat(result).hasStatus(HttpStatus.OK);
+        assertThat(result).bodyJson().extractingPath("$[*].id").asArray()
+                .containsExactly(newer.toString(), older.toString());
+        assertThat(result).bodyJson().extractingPath("$[0].lastError").isEqualTo("java.io.IOException: SMTP refused");
+        assertThat(result).bodyJson().extractingPath("$[0].attempts").isEqualTo(4);
+    }
+
+    @Test
+    void deadListHonoursAndValidatesTheLimit() {
+        jobIn("dead", 2);
+        jobIn("dead", 1);
+
+        assertThat(mvc.get().uri("/jobs/dead?limit=1").exchange()).bodyJson().extractingPath("$.length()").isEqualTo(1);
+        assertThat(mvc.get().uri("/jobs/dead?limit=0").exchange()).hasStatus(HttpStatus.BAD_REQUEST);
+        assertThat(mvc.get().uri("/jobs/dead?limit=501").exchange()).hasStatus(HttpStatus.BAD_REQUEST);
+    }
+
+    @Test
+    void replayPutsADeadJobBackInTheQueueWithItsAttemptsReset() {
+        UUID id = jobIn("dead", 1);
+
+        MvcTestResult result = mvc.post().uri("/jobs/" + id + "/replay").exchange();
+
+        assertThat(result).hasStatus(HttpStatus.OK);
+        assertThat(result).bodyJson().extractingPath("$.status").isEqualTo("queued");
+        assertThat(result).bodyJson().extractingPath("$.attempts").isEqualTo(0);
+        assertThat(result).bodyJson().extractingPath("$.lastError").isEqualTo("java.io.IOException: SMTP refused");
+        assertThat(jdbc.queryForObject("SELECT run_at <= now() FROM jobs WHERE id = ?", Boolean.class, id))
+                .as("due now").isTrue();
+        assertThat(mvc.get().uri("/jobs/dead").exchange()).bodyJson().extractingPath("$.length()").isEqualTo(0);
+    }
+
+    @Test
+    void replayOfAJobThatIsNotDeadReturns409AndChangesNothing() {
+        UUID id = jobIn("completed", 1);
+
+        assertThat(mvc.post().uri("/jobs/" + id + "/replay").exchange()).hasStatus(HttpStatus.CONFLICT);
+        assertThat(jdbc.queryForObject("SELECT status FROM jobs WHERE id = ?", String.class, id)).isEqualTo("completed");
+    }
+
+    @Test
+    void replayOfAnUnknownJobReturns404() {
+        assertThat(mvc.post().uri("/jobs/" + UUID.randomUUID() + "/replay").exchange()).hasStatus(HttpStatus.NOT_FOUND);
+    }
+
     @Test
     void repeatedKeyReturnsTheExistingJobAndCreatesOneRow() {
         String body = """

@@ -133,6 +133,19 @@ class WorkerTest {
     }
 
     @Test
+    void aReplayedDeadJobRunsAgainAndCompletes() throws Exception {
+        UUID id = jdbc.queryForObject("""
+                INSERT INTO jobs (type, payload, status, attempts, last_error)
+                VALUES ('test-record', '{"replayed": true}', 'dead', 4, 'java.io.IOException: SMTP refused')
+                RETURNING id""", UUID.class);
+
+        assertThat(jobQueue.replay(id)).isPresent();
+
+        assertThat(Handlers.ran.poll(5, SECONDS)).extracting(Ran::jobId).isEqualTo(id);
+        assertThat(awaitRow(id, "status = 'completed'")).containsEntry("attempts", 1);
+    }
+
+    @Test
     void aNonRetryableErrorEndsDeadOnTheFirstAttempt() throws Exception {
         UUID id = enqueue("test-poison", "{}");
 

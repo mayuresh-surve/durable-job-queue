@@ -2,9 +2,12 @@ package com.jobqueue;
 
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.AssertTrue;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import java.net.URI;
+import java.util.List;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -14,6 +17,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import tools.jackson.databind.JsonNode;
 
@@ -52,5 +56,22 @@ class JobController {
     @GetMapping("/{id}")
     ResponseEntity<JobQueue.JobStatus> status(@PathVariable UUID id) {
         return ResponseEntity.of(jobs.find(id));
+    }
+
+    /** The dead-letter list, most recently failed first. */
+    @GetMapping("/dead")
+    List<JobQueue.JobStatus> dead(@RequestParam(defaultValue = "50") @Min(1) @Max(500) int limit) {
+        return jobs.listDead(limit);
+    }
+
+    /** Replays a dead job: 200 with it back in the queue, 404 if unknown, 409 if it isn't dead. */
+    // shortcut: no authentication on any endpoint yet; replay is an operator action and needs it before production
+    @PostMapping("/{id}/replay")
+    ResponseEntity<JobQueue.JobStatus> replay(@PathVariable UUID id) {
+        return jobs.replay(id)
+                .map(ResponseEntity::ok)
+                .orElseGet(() -> jobs.find(id).isPresent()
+                        ? ResponseEntity.status(HttpStatus.CONFLICT).build()
+                        : ResponseEntity.notFound().build());
     }
 }

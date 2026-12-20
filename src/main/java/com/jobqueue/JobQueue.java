@@ -38,13 +38,42 @@ public class JobQueue {
                             OffsetDateTime runAt, OffsetDateTime createdAt, OffsetDateTime updatedAt) {
     }
 
+    private static final String STATUS_COLUMNS = "id, type, status, attempts, max_attempts, last_error, run_at, created_at, updated_at";
+
     public Optional<JobStatus> find(UUID id) {
-        return jdbc.sql("""
-                        SELECT id, type, status, attempts, max_attempts, last_error, run_at, created_at, updated_at
-                        FROM jobs WHERE id = :id""")
+        return jdbc.sql("SELECT " + STATUS_COLUMNS + " FROM jobs WHERE id = :id")
                 .param("id", id)
                 .query(JobStatus.class)
                 .optional();
+    }
+
+    /** Dead jobs, most recently failed first. */
+    // shortcut: first page only (newest `limit`); add keyset paging on (updated_at, id) if the dead list grows large
+    public List<JobStatus> listDead(int limit) {
+        return jdbc.sql("SELECT " + STATUS_COLUMNS + " FROM jobs WHERE status = 'dead' ORDER BY updated_at DESC, id LIMIT :limit")
+                .param("limit", limit)
+                .query(JobStatus.class)
+                .list();
+    }
+
+    /**
+     * dead → queued, with attempts reset to 0 so it gets its full max_attempts again (design.md §3), due now.
+     * last_error is kept until the next failure overwrites it, so you can still see why it died.
+     * Empty if the job is not dead (or does not exist); nothing is changed then.
+     */
+    @Transactional
+    public Optional<JobStatus> replay(UUID id) {
+        Optional<JobStatus> replayed = jdbc.sql("""
+                        UPDATE jobs SET status = 'queued', attempts = 0, run_at = now(), updated_at = now()
+                        WHERE id = :id AND status = 'dead'
+                        RETURNING\s""" + STATUS_COLUMNS) // \s: a text block drops a plain trailing space
+                .param("id", id)
+                .query(JobStatus.class)
+                .optional();
+        if (replayed.isPresent()) {
+            jdbc.sql("NOTIFY " + NOTIFY_CHANNEL).update(); // delivered on commit, like enqueue
+        }
+        return replayed;
     }
 
     /** A job a worker now holds. claimToken fences every later write about it (design.md §6). */
@@ -205,7 +234,10 @@ public class JobQueue {
         return jdbc.sql("""
                         UPDATE jobs SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
                             last_error = :error,
-                            run_at = now() + :delayMillis * interval '1 millisecond', updated_at = now()
+                            -- only a job that will retry gets a future run_at; a dead one would show a retry time it never has
+                            run_at = CASE WHEN attempts >= max_attempts THEN run_at
+                                          ELSE now() + :delayMillis * interval '1 millisecond' END,
+                            updated_at = now()
                         WHERE id = :id AND status = 'running'""")
                 .param("id", jobId)
                 .param("error", cut(error))
