@@ -18,6 +18,7 @@ services:
 
   app:
     build: .
+    stop_grace_period: 30s   # Docker sends SIGKILL after this; must exceed jobqueue.worker.shutdown-grace (20s)
     environment:
       DB_URL: jdbc:postgresql://postgres:5432/jobqueue
       DB_USER: jobqueue
