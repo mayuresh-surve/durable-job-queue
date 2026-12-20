@@ -214,16 +214,22 @@ public class JobQueue {
      * row lock, then Postgres re-checks the WHERE against the updated row, which is no longer running, so it skips it.
      * Returns how many jobs it moved.
      */
-    public int reapExpired() {
-        int moved = jdbc.sql("""
+    /** A job the reaper took back: its status is now queued, or dead if it had no attempts left. */
+    public record Reaped(UUID id, String type, int attempts, String status) {
+    }
+
+    public List<Reaped> reapExpired() {
+        List<Reaped> moved = jdbc.sql("""
                         UPDATE jobs SET
                             status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
                             last_error = 'lease expired: ' || coalesce(locked_by, 'unknown worker') || ' stopped renewing it',
                             run_at = now(),
                             updated_at = now()
-                        WHERE status = 'running' AND lease_expires_at < now()""")
-                .update();
-        if (moved > 0) {
+                        WHERE status = 'running' AND lease_expires_at < now()
+                        RETURNING id, type, attempts, status""")
+                .query(Reaped.class)
+                .list();
+        if (!moved.isEmpty()) {
             jdbc.sql("NOTIFY " + NOTIFY_CHANNEL).update(); // wake idle workers for the requeued jobs
         }
         return moved;

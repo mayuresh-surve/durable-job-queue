@@ -19,3 +19,9 @@ curl localhost:8080/actuator/health
 ```
 
 If ports 8080 or 5432 are taken, override them: `APP_PORT=8081 PG_PORT=5433 docker compose up --build`.
+
+The app logs one JSON object per line. Every line about a job, its handler's included, carries `jobId`, `jobType` and `attempt`, so a job's whole history is one filter away:
+
+```bash
+docker compose logs --no-log-prefix app | grep '^{' | jq -c 'select(.jobId == "<job id>") | {"@timestamp", level, attempt, message}'
+```

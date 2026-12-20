@@ -22,9 +22,10 @@ class Reaper {
     @Scheduled(fixedDelayString = "${jobqueue.reaper.interval}")
     void reap() {
         try {
-            int moved = queue.reapExpired();
-            if (moved > 0) {
-                log.warn("reaped {} jobs whose lease expired", moved);
+            for (JobQueue.Reaped job : queue.reapExpired()) {
+                try (JobLog.Scope ignored = JobLog.context(job.id(), job.type(), job.attempts())) {
+                    log.warn("reaped job {} of type {}: its lease expired on attempt {}; now {}", job.id(), job.type(), job.attempts(), job.status());
+                }
             }
         } catch (Exception e) {
             log.error("reaper failed; retrying next interval", e); // e.g. the database is down

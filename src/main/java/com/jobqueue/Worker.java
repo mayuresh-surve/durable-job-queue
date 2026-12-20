@@ -125,7 +125,7 @@ class Worker implements SmartLifecycle {
     }
 
     private void releaseQuietly(JobQueue.ClaimedJob job) {
-        try {
+        try (JobLog.Scope ignored = JobLog.context(job)) {
             if (queue.release(job.id(), job.claimToken())) {
                 log.warn("shutdown: released job {} of type {} unfinished after {}", job.id(), job.type(), shutdownGrace);
             }
@@ -244,7 +244,14 @@ class Worker implements SmartLifecycle {
     }
 
     private void run(JobQueue.ClaimedJob job) {
+        try (JobLog.Scope ignored = JobLog.context(job)) { // the handler's own log lines get the job's id too
+            runInContext(job);
+        }
+    }
+
+    private void runInContext(JobQueue.ClaimedJob job) {
         long started = System.nanoTime();
+        log.info("claimed job {} of type {}, attempt {} of {}", job.id(), job.type(), job.attempts(), job.maxAttempts());
         JobHandler handler = handlers.get(job.type());
         if (handler == null) {
             log.error("no handler for job {} of type {}", job.id(), job.type());
@@ -280,7 +287,9 @@ class Worker implements SmartLifecycle {
         }
         // Outside the try: if complete() itself throws (database down), the job must not be recorded as a handler failure.
         // It stays running and the lease expiry retries it, which at-least-once allows.
-        recordOutcome(job, started, queue.complete(job.id(), job.claimToken()));
+        if (recordOutcome(job, started, queue.complete(job.id(), job.claimToken()))) {
+            log.info("completed job {} in {} ms", job.id(), millisSince(started));
+        }
     }
 
     /**
@@ -289,7 +298,7 @@ class Worker implements SmartLifecycle {
      */
     // shortcut: a worker whose heartbeats keep failing goes on running its handler; design.md §5's deadline (stop at last renewal + lease − one interval) is not built yet
     private boolean beat(JobQueue.ClaimedJob job) {
-        try {
+        try (JobLog.Scope ignored = JobLog.context(job)) { // runs on the heartbeat thread, which has no context of its own
             if (!queue.heartbeat(job.id(), job.claimToken())) {
                 log.warn("job {} (claim token {}) is no longer ours: reaped or claimed by another worker; "
                         + "stopping its heartbeat, the handler keeps running and its result will be dropped", job.id(), job.claimToken());
@@ -303,11 +312,16 @@ class Worker implements SmartLifecycle {
     }
 
     /** design.md §6: a fenced write means this job ran more than once; drop the outcome and say so. */
-    private static void recordOutcome(JobQueue.ClaimedJob job, long startedNanos, boolean recorded) {
+    private static boolean recordOutcome(JobQueue.ClaimedJob job, long startedNanos, boolean recorded) {
         if (!recorded) {
-            long ranMillis = (System.nanoTime() - startedNanos) / 1_000_000;
+            long ranMillis = millisSince(startedNanos);
             log.warn("fenced: job {} (claim token {}) is no longer ours after its handler ran {} ms; outcome dropped. "
                     + "It was reaped or claimed by another worker, so it ran more than once.", job.id(), job.claimToken(), ranMillis);
         }
+        return recorded;
+    }
+
+    private static long millisSince(long startedNanos) {
+        return (System.nanoTime() - startedNanos) / 1_000_000;
     }
 }

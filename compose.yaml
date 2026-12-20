@@ -23,6 +23,7 @@ services:
       DB_URL: jdbc:postgresql://postgres:5432/jobqueue
       DB_USER: jobqueue
       DB_PASSWORD: jobqueue
+      LOGGING_STRUCTURED_FORMAT_CONSOLE: logstash   # one JSON object per line; MDC keys (jobId, jobType, attempt) are top-level fields
     ports:
       - "${APP_PORT:-8080}:8080"
     depends_on:

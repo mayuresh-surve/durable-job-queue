@@ -40,7 +40,7 @@ class FencingTest {
         staleToken = a.claimToken();
 
         jdbc.update("UPDATE jobs SET lease_expires_at = now() - interval '1 second' WHERE id = ?", id); // A stalls
-        assertThat(jobQueue.reapExpired()).isEqualTo(1);
+        assertThat(jobQueue.reapExpired()).hasSize(1);
         jdbc.update("UPDATE jobs SET run_at = now() WHERE id = ?", id);
 
         JobQueue.ClaimedJob b = jobQueue.claim("worker-B", 1).getFirst();
