@@ -195,21 +195,37 @@ public class JobQueue {
     }
 
     /**
-     * A failed attempt: running → queued, keeping the error in last_error, with run_at pushed out by {@link Backoff}
-     * so the claim skips the job until then. {@code attempts} is the claimed job's count (already incremented at claim).
+     * A failed attempt, keeping the error in last_error. With attempts left: running → queued, with run_at pushed out
+     * by {@link Backoff} so the claim skips the job until then. Out of attempts (attempts >= max_attempts): running → dead.
+     * {@code attempts} is the claimed job's count (already incremented at claim).
      * False if the job is no longer running; nothing is changed then.
      */
-    // shortcut: retries forever (at most every cap); JQ-18 moves the job to dead after max_attempts
     // shortcut: matches any running row, not this claim; JQ-21 adds the claim_token fence
     public boolean fail(UUID jobId, int attempts, String error) {
         return jdbc.sql("""
-                        UPDATE jobs SET status = 'queued', last_error = :error,
+                        UPDATE jobs SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
+                            last_error = :error,
                             run_at = now() + :delayMillis * interval '1 millisecond', updated_at = now()
                         WHERE id = :id AND status = 'running'""")
                 .param("id", jobId)
-                .param("error", error.length() > MAX_ERROR_CHARS ? error.substring(0, MAX_ERROR_CHARS) : error)
+                .param("error", cut(error))
                 .param("delayMillis", backoff.delay(attempts).toMillis())
                 .update() == 1;
+    }
+
+    /** A permanent failure ({@link NonRetryableJobException}): running → dead now, whatever attempts are left. */
+    // shortcut: matches any running row, not this claim; JQ-21 adds the claim_token fence
+    public boolean deadLetter(UUID jobId, String error) {
+        return jdbc.sql("""
+                        UPDATE jobs SET status = 'dead', last_error = :error, updated_at = now()
+                        WHERE id = :id AND status = 'running'""")
+                .param("id", jobId)
+                .param("error", cut(error))
+                .update() == 1;
+    }
+
+    private static String cut(String error) {
+        return error.length() > MAX_ERROR_CHARS ? error.substring(0, MAX_ERROR_CHARS) : error;
     }
 
     @ResponseStatus(value = HttpStatus.CONTENT_TOO_LARGE, reason = "payload is larger than 2 MB; store it elsewhere and enqueue a reference")

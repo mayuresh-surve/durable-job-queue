@@ -66,6 +66,36 @@ class CompleteFailTest {
     }
 
     @Test
+    void theLastAttemptsFailureMovesTheJobToDeadAndKeepsTheError() {
+        UUID id = claimOne();
+        jdbc.update("UPDATE jobs SET max_attempts = 2 WHERE id = ?", id);
+
+        jobQueue.fail(id, 1, "java.io.IOException: SMTP timeout");
+        assertThat(row(id)).containsEntry("status", "queued");
+
+        jdbc.update("UPDATE jobs SET run_at = now() WHERE id = ?", id); // fast-forward past the backoff
+        assertThat(jobQueue.claim("w2", 1).getFirst().attempts()).isEqualTo(2);
+        jobQueue.fail(id, 2, "java.io.IOException: SMTP refused");
+
+        assertThat(row(id)).containsEntry("status", "dead")
+                .containsEntry("attempts", 2)
+                .containsEntry("last_error", "java.io.IOException: SMTP refused");
+        jdbc.update("UPDATE jobs SET run_at = now() - interval '1 hour' WHERE id = ?", id);
+        assertThat(jobQueue.claim("w3", 1)).as("a dead job is never claimed").isEmpty();
+    }
+
+    @Test
+    void deadLetterMovesTheJobToDeadAtOnce() {
+        UUID id = claimOne();
+
+        assertThat(jobQueue.deadLetter(id, "com.jobqueue.NonRetryableJobException: unknown template")).isTrue();
+
+        assertThat(row(id)).containsEntry("status", "dead")
+                .containsEntry("attempts", 1)
+                .containsEntry("last_error", "com.jobqueue.NonRetryableJobException: unknown template");
+    }
+
+    @Test
     void aVeryLongErrorIsCut() {
         UUID id = claimOne();
         jobQueue.fail(id, 1, "x".repeat(10_000));

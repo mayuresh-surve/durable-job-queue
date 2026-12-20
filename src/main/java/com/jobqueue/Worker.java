@@ -215,8 +215,14 @@ class Worker implements SmartLifecycle {
                 () -> beat(job), heartbeatInterval.toMillis(), heartbeatInterval.toMillis(), TimeUnit.MILLISECONDS);
         try {
             handler.handle(job.id(), json.readTree(job.payload()));
+        } catch (NonRetryableJobException e) {
+            log.error("job {} of type {} failed permanently on attempt {}; moving it to dead", job.id(), job.type(), job.attempts(), e);
+            recordOutcome(job, queue.deadLetter(job.id(), e.toString()));
+            return;
         } catch (Exception e) {
-            log.error("job {} of type {} failed on attempt {}", job.id(), job.type(), job.attempts(), e);
+            boolean last = job.attempts() >= job.maxAttempts();
+            log.error("job {} of type {} failed on attempt {} of {}{}", job.id(), job.type(), job.attempts(), job.maxAttempts(),
+                    last ? "; no attempts left, moving it to dead" : "", e);
             recordOutcome(job, queue.fail(job.id(), job.attempts(), e.toString()));
             return;
         } finally {

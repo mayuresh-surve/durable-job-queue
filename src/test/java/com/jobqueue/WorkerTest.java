@@ -18,11 +18,16 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
-/** One worker thread, so jobs run in the order they were enqueued and each test can wait on the next result. */
+/**
+ * One worker thread, so jobs run in the order they were enqueued and each test can wait on the next result.
+ * Backoff is shrunk to 50–100 ms so a failing job uses up its 4 attempts in well under a second.
+ */
 @SpringBootTest(properties = {
         "jobqueue.worker.enabled=true",
         "jobqueue.worker.threads=1",
-        "jobqueue.worker.poll-interval=50ms"})
+        "jobqueue.worker.poll-interval=50ms",
+        "jobqueue.retry.base=50ms",
+        "jobqueue.retry.cap=100ms"})
 @Import({TestcontainersConfiguration.class, WorkerTest.Handlers.class})
 class WorkerTest {
 
@@ -55,6 +60,19 @@ class WorkerTest {
 
                 public void handle(UUID jobId, JsonNode payload) {
                     throw new IllegalStateException("boom");
+                }
+            };
+        }
+
+        @Bean
+        JobHandler poisonHandler() {
+            return new JobHandler() {
+                public String type() {
+                    return "test-poison";
+                }
+
+                public void handle(UUID jobId, JsonNode payload) {
+                    throw new NonRetryableJobException("payload can never be processed");
                 }
             };
         }
@@ -102,6 +120,26 @@ class WorkerTest {
         assertThat(Handlers.ran.poll(5, SECONDS)).extracting(Ran::jobId).isEqualTo(next);
         assertThat(awaitRow(failing, "last_error IS NOT NULL").get("last_error"))
                 .isEqualTo("java.lang.IllegalStateException: boom");
+    }
+
+    @Test
+    void aJobThatKeepsFailingEndsDeadAfterMaxAttemptsWithItsLastError() throws Exception {
+        UUID id = enqueue("test-fail", "{}");
+
+        Map<String, Object> row = awaitRow(id, "status = 'dead'");
+
+        assertThat(row).containsEntry("attempts", 4).containsEntry("max_attempts", 4)
+                .containsEntry("last_error", "java.lang.IllegalStateException: boom");
+    }
+
+    @Test
+    void aNonRetryableErrorEndsDeadOnTheFirstAttempt() throws Exception {
+        UUID id = enqueue("test-poison", "{}");
+
+        Map<String, Object> row = awaitRow(id, "status = 'dead'");
+
+        assertThat(row).containsEntry("attempts", 1)
+                .containsEntry("last_error", "com.jobqueue.NonRetryableJobException: payload can never be processed");
     }
 
     /** The worker records the outcome just after the handler returns, so poll briefly for it. */
