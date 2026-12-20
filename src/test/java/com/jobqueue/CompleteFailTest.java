@@ -28,6 +28,11 @@ class CompleteFailTest {
         return jobQueue.claim("w1", 1).getFirst().id();
     }
 
+    /** The claim token currently on the row: the one this test's own claim holds. */
+    private UUID token(UUID id) {
+        return jdbc.queryForObject("SELECT claim_token FROM jobs WHERE id = ?", UUID.class, id);
+    }
+
     private Map<String, Object> row(UUID id) {
         return jdbc.queryForMap("SELECT status, attempts, last_error, completed_at FROM jobs WHERE id = ?", id);
     }
@@ -36,7 +41,7 @@ class CompleteFailTest {
     void completeMovesRunningToCompletedAndKeepsTheAttempt() {
         UUID id = claimOne();
 
-        assertThat(jobQueue.complete(id)).isTrue();
+        assertThat(jobQueue.complete(id, token(id))).isTrue();
 
         Map<String, Object> row = row(id);
         assertThat(row).containsEntry("status", "completed").containsEntry("attempts", 1);
@@ -47,7 +52,7 @@ class CompleteFailTest {
     void failRequeuesWithTheErrorAndBacksOffBeforeTheNextAttempt() {
         UUID id = claimOne();
 
-        assertThat(jobQueue.fail(id, 1, "java.io.IOException: SMTP timeout")).isTrue();
+        assertThat(jobQueue.fail(id, token(id), 1, "java.io.IOException: SMTP timeout")).isTrue();
 
         assertThat(row(id)).containsEntry("status", "queued")
                 .containsEntry("attempts", 1)
@@ -70,12 +75,12 @@ class CompleteFailTest {
         UUID id = claimOne();
         jdbc.update("UPDATE jobs SET max_attempts = 2 WHERE id = ?", id);
 
-        jobQueue.fail(id, 1, "java.io.IOException: SMTP timeout");
+        jobQueue.fail(id, token(id), 1, "java.io.IOException: SMTP timeout");
         assertThat(row(id)).containsEntry("status", "queued");
 
         jdbc.update("UPDATE jobs SET run_at = now() WHERE id = ?", id); // fast-forward past the backoff
         assertThat(jobQueue.claim("w2", 1).getFirst().attempts()).isEqualTo(2);
-        jobQueue.fail(id, 2, "java.io.IOException: SMTP refused");
+        jobQueue.fail(id, token(id), 2, "java.io.IOException: SMTP refused");
 
         assertThat(row(id)).containsEntry("status", "dead")
                 .containsEntry("attempts", 2)
@@ -90,7 +95,7 @@ class CompleteFailTest {
     void deadLetterMovesTheJobToDeadAtOnce() {
         UUID id = claimOne();
 
-        assertThat(jobQueue.deadLetter(id, "com.jobqueue.NonRetryableJobException: unknown template")).isTrue();
+        assertThat(jobQueue.deadLetter(id, token(id), "com.jobqueue.NonRetryableJobException: unknown template")).isTrue();
 
         assertThat(row(id)).containsEntry("status", "dead")
                 .containsEntry("attempts", 1)
@@ -100,17 +105,17 @@ class CompleteFailTest {
     @Test
     void aVeryLongErrorIsCut() {
         UUID id = claimOne();
-        jobQueue.fail(id, 1, "x".repeat(10_000));
+        jobQueue.fail(id, token(id), 1, "x".repeat(10_000));
         assertThat((String) row(id).get("last_error")).hasSize(JobQueue.MAX_ERROR_CHARS);
     }
 
     @Test
     void aJobThatIsNoLongerRunningIsLeftUnchanged() {
         UUID id = claimOne();
-        jobQueue.complete(id);
+        jobQueue.complete(id, token(id));
 
-        assertThat(jobQueue.complete(id)).isFalse();
-        assertThat(jobQueue.fail(id, 1, "late failure")).isFalse();
+        assertThat(jobQueue.complete(id, token(id))).isFalse();
+        assertThat(jobQueue.fail(id, token(id), 1, "late failure")).isFalse();
         assertThat(row(id)).containsEntry("status", "completed").containsEntry("last_error", null);
     }
 }

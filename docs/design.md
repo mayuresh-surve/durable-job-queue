@@ -89,6 +89,10 @@ Setting `run_at = now()` on enqueue means one column orders new jobs (FIFO) and 
   If 0 rows changed, the worker has lost the job. It gets a conflict and the row is left unchanged.
 - The check and the write are one statement; reading first and writing second would race.
 - **When a worker's fenced write changes 0 rows,** it drops the work: no retry, and no exception into the poll loop. It writes a **WARN** log line with the job id, its own `claim_token` and how long the handler ran, and increments the counter `jobs_fenced_total`. Each increment means the job ran twice. A rising count says the lease is too short or handlers are stalling.
+- The five fenced writes are heartbeat, complete, fail, dead-letter and release (shutdown). The reaper and replay take no token: they don't act for a claim, and their own `WHERE` (`running` with an expired lease; `dead`) is their guard.
+- `id` stays in the `WHERE` next to the token because it is the primary key (one index lookup); `claim_token` has no index. `status = 'running'` stays because the token remains on a finished row: without it, a late `fail()` from the same worker could requeue a completed job.
+- **A lease that expired but was not reaped yet is still honoured** (decided 2026-12-20): the token proves ownership, the lease only decides when the reaper may take the job away. No one else can hold the job until the reaper moves it, and that changes the token. Rejecting it would throw away finished work and cause a needless second run.
+- A heartbeat that returns false (job reaped or claimed by someone else) stops the heartbeat; the handler keeps running and its final write is fenced. Duplicate side effects are left to handler idempotency (JQ-23).
 - Fencing protects the jobs row only, not external side effects (see section 1).
 
 ## 7. Retries

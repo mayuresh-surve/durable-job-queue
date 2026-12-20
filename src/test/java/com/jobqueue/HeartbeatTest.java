@@ -87,7 +87,7 @@ class HeartbeatTest {
     void heartbeatOnAJobThatIsNoLongerRunningChangesNothing() {
         UUID id = jdbc.queryForObject(
                 "INSERT INTO jobs (type, payload, status) VALUES ('other', '{}', 'completed') RETURNING id", UUID.class);
-        assertThat(jobQueue.heartbeat(id)).isFalse();
+        assertThat(jobQueue.heartbeat(id, UUID.randomUUID())).isFalse();
         assertThat(row(id).get("lease_expires_at")).isNull();
     }
 }
