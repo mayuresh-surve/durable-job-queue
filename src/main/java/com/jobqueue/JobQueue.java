@@ -149,6 +149,17 @@ public class JobQueue {
         return new Enqueued(existing.id(), existing.status(), false);
     }
 
+    /** Pushes a running job's lease to now + lease (design.md §5). False if the job is no longer running. */
+    // shortcut: matches any running row, not this claim; JQ-21 adds the claim_token fence so a stale worker cannot extend another's lease
+    public boolean heartbeat(UUID jobId) {
+        return jdbc.sql("""
+                        UPDATE jobs SET lease_expires_at = now() + :leaseMillis * interval '1 millisecond', updated_at = now()
+                        WHERE id = :id AND status = 'running'""")
+                .param("id", jobId)
+                .param("leaseMillis", lease.toMillis())
+                .update() == 1;
+    }
+
     /** running → completed. False if the job is no longer running, e.g. it was already finished; nothing is changed then. */
     // shortcut: matches any running row, not this claim; JQ-21 adds the claim_token fence so a stale worker is rejected
     public boolean complete(UUID jobId) {
