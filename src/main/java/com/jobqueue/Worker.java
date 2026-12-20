@@ -10,6 +10,8 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -50,12 +52,15 @@ class Worker implements SmartLifecycle {
     private final int threads;
     private final Duration pollInterval;
     private final Duration heartbeatInterval;
+    private final Duration shutdownGrace;
     // locked_by = worker-<host>-<pid>-<n>. The host matters: in a container the pid is always 1, so pid alone repeats across instances.
     private final String instanceId = "worker-" + hostName() + "-" + ProcessHandle.current().pid();
     private volatile boolean running;
     private volatile Connection listenerConnection;
     private ExecutorService pool;
     private ScheduledExecutorService heartbeats; // one thread renews the leases of every running job on this instance
+    private final Map<UUID, JobQueue.ClaimedJob> inFlight = new ConcurrentHashMap<>(); // jobs whose handler is running now
+    private volatile boolean forcedStop;
 
     private final Object idle = new Object();
     private long wakeups; // guarded by idle; counting wake-ups (not a flag) means one that lands mid-claim is not lost
@@ -63,7 +68,8 @@ class Worker implements SmartLifecycle {
     Worker(JobQueue queue, List<JobHandler> handlers, JsonMapper json, JdbcConnectionDetails db,
            @Value("${jobqueue.worker.threads}") int threads,
            @Value("${jobqueue.worker.poll-interval}") Duration pollInterval,
-           @Value("${jobqueue.worker.heartbeat-interval}") Duration heartbeatInterval) {
+           @Value("${jobqueue.worker.heartbeat-interval}") Duration heartbeatInterval,
+           @Value("${jobqueue.worker.shutdown-grace}") Duration shutdownGrace) {
         this.queue = queue;
         // toMap throws on a duplicate key, so two handlers for one type fail at startup, not at run time.
         this.handlers = handlers.stream().collect(Collectors.toMap(JobHandler::type, Function.identity()));
@@ -72,6 +78,7 @@ class Worker implements SmartLifecycle {
         this.threads = threads;
         this.pollInterval = pollInterval;
         this.heartbeatInterval = heartbeatInterval;
+        this.shutdownGrace = shutdownGrace;
     }
 
     @Override
@@ -87,13 +94,44 @@ class Worker implements SmartLifecycle {
         log.info("started {} workers for job types {}", threads, handlers.keySet());
     }
 
-    // shortcut: interrupts handlers mid-job and leaves their jobs running until the lease expires; JQ-20 adds graceful finish-or-release
+    /**
+     * Graceful shutdown (SIGTERM): stop claiming, let running handlers finish for up to {@code shutdown-grace},
+     * then give back any job still running (release: running → queued) and interrupt its handler.
+     * Heartbeats keep running during the grace, so no lease expires while we wait. Leaves no job of ours running.
+     */
     @Override
     public void stop() {
         running = false;
+        wakeWorkers();                    // idle loops see running == false and exit
         closeQuietly(listenerConnection); // unblocks getNotifications at once
-        pool.shutdownNow();
-        heartbeats.shutdownNow();
+        pool.shutdown();
+        try {
+            if (!pool.awaitTermination(shutdownGrace.toMillis(), TimeUnit.MILLISECONDS)) {
+                forcedStop = true; // from here, a handler failing is the interrupt we cause, not a real failure
+                for (JobQueue.ClaimedJob job : inFlight.values()) {
+                    releaseQuietly(job);
+                }
+                pool.shutdownNow();
+                pool.awaitTermination(5, TimeUnit.SECONDS);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            pool.shutdownNow();
+        } finally {
+            heartbeats.shutdownNow();
+        }
+        log.info("workers stopped");
+    }
+
+    private void releaseQuietly(JobQueue.ClaimedJob job) {
+        try {
+            if (queue.release(job.id())) {
+                log.warn("shutdown: released job {} of type {} unfinished after {}", job.id(), job.type(), shutdownGrace);
+            }
+        } catch (Exception e) {
+            // the database is unreachable: the lease will expire and the reaper requeues the job instead
+            log.error("shutdown: could not release job {}; the reaper will requeue it after its lease", job.id(), e);
+        }
     }
 
     /** Holds one LISTEN connection and wakes idle workers on every NOTIFY. Reconnects after poll-interval if it drops. */
@@ -213,20 +251,26 @@ class Worker implements SmartLifecycle {
         }
         ScheduledFuture<?> heartbeat = heartbeats.scheduleAtFixedRate(
                 () -> beat(job), heartbeatInterval.toMillis(), heartbeatInterval.toMillis(), TimeUnit.MILLISECONDS);
+        inFlight.put(job.id(), job);
         try {
             handler.handle(job.id(), json.readTree(job.payload()));
-        } catch (NonRetryableJobException e) {
-            log.error("job {} of type {} failed permanently on attempt {}; moving it to dead", job.id(), job.type(), job.attempts(), e);
-            recordOutcome(job, queue.deadLetter(job.id(), e.toString()));
-            return;
         } catch (Exception e) {
-            boolean last = job.attempts() >= job.maxAttempts();
-            log.error("job {} of type {} failed on attempt {} of {}{}", job.id(), job.type(), job.attempts(), job.maxAttempts(),
-                    last ? "; no attempts left, moving it to dead" : "", e);
-            recordOutcome(job, queue.fail(job.id(), job.attempts(), e.toString()));
+            if (forcedStop) {
+                // stop() already released this job, then interrupted the handler: not a failure to record
+                log.info("job {} interrupted by shutdown after it was released", job.id());
+            } else if (e instanceof NonRetryableJobException) {
+                log.error("job {} of type {} failed permanently on attempt {}; moving it to dead", job.id(), job.type(), job.attempts(), e);
+                recordOutcome(job, queue.deadLetter(job.id(), e.toString()));
+            } else {
+                boolean last = job.attempts() >= job.maxAttempts();
+                log.error("job {} of type {} failed on attempt {} of {}{}", job.id(), job.type(), job.attempts(), job.maxAttempts(),
+                        last ? "; no attempts left, moving it to dead" : "", e);
+                recordOutcome(job, queue.fail(job.id(), job.attempts(), e.toString()));
+            }
             return;
         } finally {
             heartbeat.cancel(false);
+            inFlight.remove(job.id());
         }
         // Outside the try: if complete() itself throws (database down), the job must not be recorded as a handler failure.
         // It stays running and the lease expiry retries it, which at-least-once allows.

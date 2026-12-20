@@ -18,6 +18,7 @@ jobqueue:
     threads: 50          # design.md §11
     poll-interval: 5s    # sleep when the queue is empty (design.md §4)
     heartbeat-interval: 5s  # renew the lease this often while a handler runs (design.md §5)
+    shutdown-grace: 20s  # on SIGTERM, let handlers finish this long, then release their jobs (keep below compose stop_grace_period)
   retry:                 # design.md §7, D-004: min(cap, base × 2^(attempts − 1)), equal jitter
     base: 5s
     cap: 60s

@@ -213,6 +213,23 @@ public class JobQueue {
                 .update() == 1;
     }
 
+    /**
+     * running → queued, due now, for a job this instance gives back on shutdown (design.md §3). The attempt stays
+     * counted (accepted in design.md §14: shutdowns are rare). False if the job is no longer running.
+     */
+    // shortcut: matches any running row, not this claim; JQ-21 adds the claim_token fence
+    public boolean release(UUID jobId) {
+        boolean released = jdbc.sql("""
+                        UPDATE jobs SET status = 'queued', run_at = now(), updated_at = now()
+                        WHERE id = :id AND status = 'running'""")
+                .param("id", jobId)
+                .update() == 1;
+        if (released) {
+            jdbc.sql("NOTIFY " + NOTIFY_CHANNEL).update(); // another instance can take it at once
+        }
+        return released;
+    }
+
     /** running → completed. False if the job is no longer running, e.g. it was already finished; nothing is changed then. */
     // shortcut: matches any running row, not this claim; JQ-21 adds the claim_token fence so a stale worker is rejected
     public boolean complete(UUID jobId) {
