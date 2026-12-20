@@ -12,6 +12,9 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.postgresql.PGConnection;
@@ -46,18 +49,21 @@ class Worker implements SmartLifecycle {
     private final JdbcConnectionDetails db;
     private final int threads;
     private final Duration pollInterval;
+    private final Duration heartbeatInterval;
     // locked_by = worker-<host>-<pid>-<n>. The host matters: in a container the pid is always 1, so pid alone repeats across instances.
     private final String instanceId = "worker-" + hostName() + "-" + ProcessHandle.current().pid();
     private volatile boolean running;
     private volatile Connection listenerConnection;
     private ExecutorService pool;
+    private ScheduledExecutorService heartbeats; // one thread renews the leases of every running job on this instance
 
     private final Object idle = new Object();
     private long wakeups; // guarded by idle; counting wake-ups (not a flag) means one that lands mid-claim is not lost
 
     Worker(JobQueue queue, List<JobHandler> handlers, JsonMapper json, JdbcConnectionDetails db,
            @Value("${jobqueue.worker.threads}") int threads,
-           @Value("${jobqueue.worker.poll-interval}") Duration pollInterval) {
+           @Value("${jobqueue.worker.poll-interval}") Duration pollInterval,
+           @Value("${jobqueue.worker.heartbeat-interval}") Duration heartbeatInterval) {
         this.queue = queue;
         // toMap throws on a duplicate key, so two handlers for one type fail at startup, not at run time.
         this.handlers = handlers.stream().collect(Collectors.toMap(JobHandler::type, Function.identity()));
@@ -65,11 +71,13 @@ class Worker implements SmartLifecycle {
         this.db = db;
         this.threads = threads;
         this.pollInterval = pollInterval;
+        this.heartbeatInterval = heartbeatInterval;
     }
 
     @Override
     public void start() {
         running = true;
+        heartbeats = Executors.newSingleThreadScheduledExecutor();
         pool = Executors.newFixedThreadPool(threads + 1);
         pool.submit(this::listen);
         for (int i = 0; i < threads; i++) {
@@ -85,6 +93,7 @@ class Worker implements SmartLifecycle {
         running = false;
         closeQuietly(listenerConnection); // unblocks getNotifications at once
         pool.shutdownNow();
+        heartbeats.shutdownNow();
     }
 
     /** Holds one LISTEN connection and wakes idle workers on every NOTIFY. Reconnects after poll-interval if it drops. */
@@ -202,16 +211,32 @@ class Worker implements SmartLifecycle {
             recordOutcome(job, queue.fail(job.id(), "no handler for type " + job.type()));
             return;
         }
+        ScheduledFuture<?> heartbeat = heartbeats.scheduleAtFixedRate(
+                () -> beat(job), heartbeatInterval.toMillis(), heartbeatInterval.toMillis(), TimeUnit.MILLISECONDS);
         try {
             handler.handle(job.id(), json.readTree(job.payload()));
         } catch (Exception e) {
             log.error("job {} of type {} failed on attempt {}", job.id(), job.type(), job.attempts(), e);
             recordOutcome(job, queue.fail(job.id(), e.toString()));
             return;
+        } finally {
+            heartbeat.cancel(false);
         }
         // Outside the try: if complete() itself throws (database down), the job must not be recorded as a handler failure.
         // It stays running and the lease expiry retries it, which at-least-once allows.
         recordOutcome(job, queue.complete(job.id()));
+    }
+
+    // shortcut: a worker whose heartbeats keep failing goes on running its handler; design.md §5's deadline (stop at last renewal + lease − one interval) is not built yet
+    private void beat(JobQueue.ClaimedJob job) {
+        try {
+            if (!queue.heartbeat(job.id())) {
+                log.warn("job {} is no longer running; its lease was not renewed", job.id());
+            }
+        } catch (Exception e) {
+            // must not throw: scheduleAtFixedRate silently stops a task that throws
+            log.warn("heartbeat for job {} failed; retrying in {}", job.id(), heartbeatInterval, e);
+        }
     }
 
     private static void recordOutcome(JobQueue.ClaimedJob job, boolean recorded) {
