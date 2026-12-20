@@ -103,10 +103,11 @@ class SlowWorkerFencingTest {
         Map<String, Object> whileBHoldsIt = waitForBToHoldTheJob();
 
         boolean accepted = lateWrite.get(); // A wakes up, its handler done, and reports with its old token
+        Map<String, Object> afterAsWrite = ownership(); // read before releasing B, or B may complete in between
         Handlers.aHasWritten.countDown();
 
         assertThat(accepted).as("A's late write accepted").isFalse();
-        assertThat(ownership()).as("B's row after A's late write").isEqualTo(whileBHoldsIt);
+        assertThat(afterAsWrite).as("B's row after A's late write").isEqualTo(whileBHoldsIt);
 
         // B still owns the job and finishes it normally.
         Map<String, Object> end = null;
