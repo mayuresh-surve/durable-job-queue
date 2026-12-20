@@ -2,6 +2,7 @@ package com.jobqueue;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.time.OffsetDateTime;
 import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -59,6 +60,43 @@ class JobControllerTest {
         assertThat(result).bodyJson().extractingPath("$.lastError").isEqualTo("SMTP timeout");
         assertThat(result).bodyJson().extractingPath("$.runAt").asString().isNotBlank();
         assertThat(result).bodyJson().doesNotHavePath("$.payload");
+    }
+
+    @Autowired
+    JobQueue jobQueue;
+
+    @Test
+    void aJobScheduledForLaterIsStoredWithItsRunAtAndIsNotClaimedYet() {
+        String runAt = OffsetDateTime.now().plusHours(1).toString();
+
+        MvcTestResult result = post("""
+                {"type": "send-reminder", "payload": {}, "runAt": "%s"}""".formatted(runAt));
+
+        assertThat(result).hasStatus(HttpStatus.CREATED);
+        String id = result.getResponse().getHeader("Location").substring("/jobs/".length());
+        Double offBy = jdbc.queryForObject("SELECT abs(extract(epoch FROM run_at - ?::timestamptz)) FROM jobs WHERE id = ?",
+                Double.class, runAt, UUID.fromString(id));
+        assertThat(offBy).as("seconds between requested and stored runAt").isLessThan(0.001);
+        assertThat(jobQueue.claim("w1", 10)).as("claimable before its run time").isEmpty();
+    }
+
+    @Test
+    void aPastRunAtIsClampedToNowSoItCannotJumpTheQueue() {
+        String location = post("""
+                {"type": "send-reminder", "payload": {}, "runAt": "1970-01-01T00:00:00Z"}""").getResponse().getHeader("Location");
+
+        assertThat(jdbc.queryForObject("SELECT run_at = now() FROM jobs WHERE id = ?", Boolean.class,
+                UUID.fromString(location.substring("/jobs/".length())))).isTrue();
+    }
+
+    @Test
+    void aRunAtThatIsNotAnIsoTimeWithAnOffsetReturns400() {
+        assertThat(post("""
+                {"type": "send-reminder", "payload": {}, "runAt": "tomorrow"}""")).hasStatus(HttpStatus.BAD_REQUEST);
+        assertThat(post("""
+                {"type": "send-reminder", "payload": {}, "runAt": "2027-01-01T09:00:00"}""")) // no zone: ambiguous
+                .hasStatus(HttpStatus.BAD_REQUEST);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM jobs", Integer.class)).isZero();
     }
 
     @Test

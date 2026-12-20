@@ -137,13 +137,22 @@ public class JobQueue {
                 .list();
     }
 
+    /** Enqueues a job that is due now. See {@link #enqueue(String, JsonNode, String, OffsetDateTime)}. */
+    public Enqueued enqueue(String type, JsonNode payload, String idempotencyKey) {
+        return enqueue(type, payload, idempotencyKey, null);
+    }
+
     /**
      * Enqueues a job. With an idempotency key (design.md §8), a repeat of the same type, key and
      * payload returns the existing job instead of a new one; the same key with a different
      * payload throws {@link IdempotencyKeyConflictException}.
+     *
+     * @param runAt when the job becomes claimable (a scheduled job); null or a past time means now.
+     *              The claim skips it until then (WHERE run_at &lt;= now()). A past time is clamped to now: the claim
+     *              orders by run_at, so an old timestamp would otherwise jump the queue. (greatest() ignores a null.)
      */
     @Transactional
-    public Enqueued enqueue(String type, JsonNode payload, String idempotencyKey) {
+    public Enqueued enqueue(String type, JsonNode payload, String idempotencyKey, OffsetDateTime runAt) {
         String json = payload.toString();
         // shortcut: checked after the body is parsed, so a huge request still costs memory; add a body-size limit at the proxy or servlet filter before production
         if (json.getBytes(UTF_8).length > MAX_PAYLOAD_BYTES) {
@@ -152,11 +161,11 @@ public class JobQueue {
 
         // The unique index settles races: of two concurrent inserts with one key, the second waits for the first, then does nothing.
         var inserted = jdbc.sql("""
-                        INSERT INTO jobs (type, payload, idempotency_key, payload_hash)
-                        VALUES (:type, CAST(:payload AS jsonb), :key, %s)
+                        INSERT INTO jobs (type, payload, idempotency_key, payload_hash, run_at)
+                        VALUES (:type, CAST(:payload AS jsonb), :key, %s, greatest(CAST(:runAt AS timestamptz), now()))
                         ON CONFLICT (type, idempotency_key) DO NOTHING
                         RETURNING id""".formatted(PAYLOAD_HASH))
-                .param("type", type).param("payload", json).param("key", idempotencyKey)
+                .param("type", type).param("payload", json).param("key", idempotencyKey).param("runAt", runAt)
                 .query(UUID.class).optional();
         if (inserted.isPresent()) {
             // Doorbell for idle workers (design.md §4). Postgres delivers it only when this transaction commits,

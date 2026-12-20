@@ -7,6 +7,7 @@ import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.Size;
 import java.net.URI;
+import java.time.OffsetDateTime;
 import java.util.List;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
@@ -25,7 +26,8 @@ import tools.jackson.databind.JsonNode;
 @RequestMapping("/jobs")
 class JobController {
 
-    record EnqueueRequest(@NotBlank @Size(max = 100) String type, JsonNode payload) {
+    /** runAt is optional: an ISO-8601 time with an offset, e.g. "2027-01-01T09:00:00Z". Absent or past means now. */
+    record EnqueueRequest(@NotBlank @Size(max = 100) String type, JsonNode payload, OffsetDateTime runAt) {
         @AssertTrue(message = "payload must be a JSON object")
         boolean isPayloadAnObject() {
             return payload != null && payload.isObject(); // also rejects "payload": null
@@ -46,7 +48,7 @@ class JobController {
     ResponseEntity<EnqueueResponse> enqueue(
             @RequestHeader(name = "Idempotency-Key", required = false) @Size(min = 1, max = 200) String idempotencyKey,
             @Valid @RequestBody EnqueueRequest request) {
-        JobQueue.Enqueued job = jobs.enqueue(request.type(), request.payload(), idempotencyKey);
+        JobQueue.Enqueued job = jobs.enqueue(request.type(), request.payload(), idempotencyKey, request.runAt());
         return ResponseEntity.status(job.created() ? HttpStatus.CREATED : HttpStatus.OK)
                 .location(URI.create("/jobs/" + job.id()))
                 .body(new EnqueueResponse(job.id(), job.status()));
