@@ -202,27 +202,33 @@ public class JobQueue {
         return moved;
     }
 
-    /** Pushes a running job's lease to now + lease (design.md §5). False if the job is no longer running. */
-    // shortcut: matches any running row, not this claim; JQ-21 adds the claim_token fence so a stale worker cannot extend another's lease
-    public boolean heartbeat(UUID jobId) {
+    // Fencing (design.md §6): the five worker writes below each match id (primary key: one index lookup)
+    // + this claim's token + status = 'running', in one statement. False means this worker no longer owns the job:
+    // it was reaped, someone else claimed it, or it already finished (the token stays on a finished row, hence the
+    // status check). A lease that expired but was not reaped yet is still honoured: the token proves ownership,
+    // the lease only decides when the reaper may take the job away.
+
+    /** Pushes a running job's lease to now + lease (design.md §5). False if this claim no longer owns the job. */
+    public boolean heartbeat(UUID jobId, UUID claimToken) {
         return jdbc.sql("""
                         UPDATE jobs SET lease_expires_at = now() + :leaseMillis * interval '1 millisecond', updated_at = now()
-                        WHERE id = :id AND status = 'running'""")
+                        WHERE id = :id AND claim_token = :token AND status = 'running'""")
                 .param("id", jobId)
+                .param("token", claimToken)
                 .param("leaseMillis", lease.toMillis())
                 .update() == 1;
     }
 
     /**
      * running → queued, due now, for a job this instance gives back on shutdown (design.md §3). The attempt stays
-     * counted (accepted in design.md §14: shutdowns are rare). False if the job is no longer running.
+     * counted (accepted in design.md §14: shutdowns are rare). False if this claim no longer owns the job.
      */
-    // shortcut: matches any running row, not this claim; JQ-21 adds the claim_token fence
-    public boolean release(UUID jobId) {
+    public boolean release(UUID jobId, UUID claimToken) {
         boolean released = jdbc.sql("""
                         UPDATE jobs SET status = 'queued', run_at = now(), updated_at = now()
-                        WHERE id = :id AND status = 'running'""")
+                        WHERE id = :id AND claim_token = :token AND status = 'running'""")
                 .param("id", jobId)
+                .param("token", claimToken)
                 .update() == 1;
         if (released) {
             jdbc.sql("NOTIFY " + NOTIFY_CHANNEL).update(); // another instance can take it at once
@@ -230,13 +236,13 @@ public class JobQueue {
         return released;
     }
 
-    /** running → completed. False if the job is no longer running, e.g. it was already finished; nothing is changed then. */
-    // shortcut: matches any running row, not this claim; JQ-21 adds the claim_token fence so a stale worker is rejected
-    public boolean complete(UUID jobId) {
+    /** running → completed. False if this claim no longer owns the job; nothing is changed then. */
+    public boolean complete(UUID jobId, UUID claimToken) {
         return jdbc.sql("""
                         UPDATE jobs SET status = 'completed', completed_at = now(), updated_at = now()
-                        WHERE id = :id AND status = 'running'""")
+                        WHERE id = :id AND claim_token = :token AND status = 'running'""")
                 .param("id", jobId)
+                .param("token", claimToken)
                 .update() == 1;
     }
 
@@ -244,10 +250,9 @@ public class JobQueue {
      * A failed attempt, keeping the error in last_error. With attempts left: running → queued, with run_at pushed out
      * by {@link Backoff} so the claim skips the job until then. Out of attempts (attempts >= max_attempts): running → dead.
      * {@code attempts} is the claimed job's count (already incremented at claim).
-     * False if the job is no longer running; nothing is changed then.
+     * False if this claim no longer owns the job; nothing is changed then.
      */
-    // shortcut: matches any running row, not this claim; JQ-21 adds the claim_token fence
-    public boolean fail(UUID jobId, int attempts, String error) {
+    public boolean fail(UUID jobId, UUID claimToken, int attempts, String error) {
         return jdbc.sql("""
                         UPDATE jobs SET status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
                             last_error = :error,
@@ -255,20 +260,21 @@ public class JobQueue {
                             run_at = CASE WHEN attempts >= max_attempts THEN run_at
                                           ELSE now() + :delayMillis * interval '1 millisecond' END,
                             updated_at = now()
-                        WHERE id = :id AND status = 'running'""")
+                        WHERE id = :id AND claim_token = :token AND status = 'running'""")
                 .param("id", jobId)
+                .param("token", claimToken)
                 .param("error", cut(error))
                 .param("delayMillis", backoff.delay(attempts).toMillis())
                 .update() == 1;
     }
 
     /** A permanent failure ({@link NonRetryableJobException}): running → dead now, whatever attempts are left. */
-    // shortcut: matches any running row, not this claim; JQ-21 adds the claim_token fence
-    public boolean deadLetter(UUID jobId, String error) {
+    public boolean deadLetter(UUID jobId, UUID claimToken, String error) {
         return jdbc.sql("""
                         UPDATE jobs SET status = 'dead', last_error = :error, updated_at = now()
-                        WHERE id = :id AND status = 'running'""")
+                        WHERE id = :id AND claim_token = :token AND status = 'running'""")
                 .param("id", jobId)
+                .param("token", claimToken)
                 .param("error", cut(error))
                 .update() == 1;
     }

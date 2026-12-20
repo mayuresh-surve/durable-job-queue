@@ -17,6 +17,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import org.postgresql.PGConnection;
@@ -125,7 +126,7 @@ class Worker implements SmartLifecycle {
 
     private void releaseQuietly(JobQueue.ClaimedJob job) {
         try {
-            if (queue.release(job.id())) {
+            if (queue.release(job.id(), job.claimToken())) {
                 log.warn("shutdown: released job {} of type {} unfinished after {}", job.id(), job.type(), shutdownGrace);
             }
         } catch (Exception e) {
@@ -243,14 +244,19 @@ class Worker implements SmartLifecycle {
     }
 
     private void run(JobQueue.ClaimedJob job) {
+        long started = System.nanoTime();
         JobHandler handler = handlers.get(job.type());
         if (handler == null) {
             log.error("no handler for job {} of type {}", job.id(), job.type());
-            recordOutcome(job, queue.fail(job.id(), job.attempts(), "no handler for type " + job.type()));
+            recordOutcome(job, started, queue.fail(job.id(), job.claimToken(), job.attempts(), "no handler for type " + job.type()));
             return;
         }
-        ScheduledFuture<?> heartbeat = heartbeats.scheduleAtFixedRate(
-                () -> beat(job), heartbeatInterval.toMillis(), heartbeatInterval.toMillis(), TimeUnit.MILLISECONDS);
+        AtomicReference<ScheduledFuture<?>> heartbeat = new AtomicReference<>();
+        heartbeat.set(heartbeats.scheduleAtFixedRate(() -> {
+            if (!beat(job)) {
+                heartbeat.get().cancel(false); // the job is gone for good: renewing again cannot win it back
+            }
+        }, heartbeatInterval.toMillis(), heartbeatInterval.toMillis(), TimeUnit.MILLISECONDS));
         inFlight.put(job.id(), job);
         try {
             handler.handle(job.id(), json.readTree(job.payload()));
@@ -260,38 +266,48 @@ class Worker implements SmartLifecycle {
                 log.info("job {} interrupted by shutdown after it was released", job.id());
             } else if (e instanceof NonRetryableJobException) {
                 log.error("job {} of type {} failed permanently on attempt {}; moving it to dead", job.id(), job.type(), job.attempts(), e);
-                recordOutcome(job, queue.deadLetter(job.id(), e.toString()));
+                recordOutcome(job, started, queue.deadLetter(job.id(), job.claimToken(), e.toString()));
             } else {
                 boolean last = job.attempts() >= job.maxAttempts();
                 log.error("job {} of type {} failed on attempt {} of {}{}", job.id(), job.type(), job.attempts(), job.maxAttempts(),
                         last ? "; no attempts left, moving it to dead" : "", e);
-                recordOutcome(job, queue.fail(job.id(), job.attempts(), e.toString()));
+                recordOutcome(job, started, queue.fail(job.id(), job.claimToken(), job.attempts(), e.toString()));
             }
             return;
         } finally {
-            heartbeat.cancel(false);
+            heartbeat.get().cancel(false);
             inFlight.remove(job.id());
         }
         // Outside the try: if complete() itself throws (database down), the job must not be recorded as a handler failure.
         // It stays running and the lease expiry retries it, which at-least-once allows.
-        recordOutcome(job, queue.complete(job.id()));
+        recordOutcome(job, started, queue.complete(job.id(), job.claimToken()));
     }
 
+    /**
+     * Renews the lease. Returns false only when the job is no longer ours (reaped or claimed by someone else);
+     * the handler keeps running and fencing rejects its final write. A database error is logged and retried.
+     */
     // shortcut: a worker whose heartbeats keep failing goes on running its handler; design.md §5's deadline (stop at last renewal + lease − one interval) is not built yet
-    private void beat(JobQueue.ClaimedJob job) {
+    private boolean beat(JobQueue.ClaimedJob job) {
         try {
-            if (!queue.heartbeat(job.id())) {
-                log.warn("job {} is no longer running; its lease was not renewed", job.id());
+            if (!queue.heartbeat(job.id(), job.claimToken())) {
+                log.warn("job {} (claim token {}) is no longer ours: reaped or claimed by another worker; "
+                        + "stopping its heartbeat, the handler keeps running and its result will be dropped", job.id(), job.claimToken());
+                return false;
             }
         } catch (Exception e) {
             // must not throw: scheduleAtFixedRate silently stops a task that throws
             log.warn("heartbeat for job {} failed; retrying in {}", job.id(), heartbeatInterval, e);
         }
+        return true;
     }
 
-    private static void recordOutcome(JobQueue.ClaimedJob job, boolean recorded) {
+    /** design.md §6: a fenced write means this job ran more than once; drop the outcome and say so. */
+    private static void recordOutcome(JobQueue.ClaimedJob job, long startedNanos, boolean recorded) {
         if (!recorded) {
-            log.warn("job {} was no longer running, so its outcome was not recorded", job.id());
+            long ranMillis = (System.nanoTime() - startedNanos) / 1_000_000;
+            log.warn("fenced: job {} (claim token {}) is no longer ours after its handler ran {} ms; outcome dropped. "
+                    + "It was reaped or claimed by another worker, so it ran more than once.", job.id(), job.claimToken(), ranMillis);
         }
     }
 }
