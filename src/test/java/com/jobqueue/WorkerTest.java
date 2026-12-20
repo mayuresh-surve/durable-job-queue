@@ -149,7 +149,7 @@ class WorkerTest {
 
     @Test
     void aScheduledJobIsNotRunBeforeItsRunTimeAndRunsOnceDue() throws Exception {
-        UUID id = jobQueue.enqueue("test-record", json.readTree("{}"), null, OffsetDateTime.now().plusSeconds(2)).id();
+        UUID id = jobQueue.enqueue("test-record", json.readTree("{}"), null, OffsetDateTime.now().plusSeconds(2), 0).id();
 
         // The worker polls every 50 ms here, so it sees the job many times before it is due.
         assertThat(Handlers.ran.poll(1_200, MILLISECONDS)).as("ran before its run time").isNull();

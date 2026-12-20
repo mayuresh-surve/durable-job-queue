@@ -66,6 +66,25 @@ class JobControllerTest {
     JobQueue jobQueue;
 
     @Test
+    void priorityIsStoredAndShownAndDefaultsToZero() {
+        String high = post("""
+                {"type": "send-email", "payload": {}, "priority": 7}""").getResponse().getHeader("Location");
+        String normal = post("""
+                {"type": "send-email", "payload": {}}""").getResponse().getHeader("Location");
+
+        assertThat(mvc.get().uri(high).exchange()).bodyJson().extractingPath("$.priority").isEqualTo(7);
+        assertThat(mvc.get().uri(normal).exchange()).bodyJson().extractingPath("$.priority").isEqualTo(0);
+    }
+
+    @Test
+    void priorityOutsideMinus100To100Returns400() {
+        assertThat(post("""
+                {"type": "send-email", "payload": {}, "priority": 101}""")).hasStatus(HttpStatus.BAD_REQUEST);
+        assertThat(post("""
+                {"type": "send-email", "payload": {}, "priority": -101}""")).hasStatus(HttpStatus.BAD_REQUEST);
+    }
+
+    @Test
     void aJobScheduledForLaterIsStoredWithItsRunAtAndIsNotClaimedYet() {
         String runAt = OffsetDateTime.now().plusHours(1).toString();
 

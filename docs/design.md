@@ -70,6 +70,12 @@ FOR UPDATE SKIP LOCKED
 
 Setting `run_at = now()` on enqueue means one column orders new jobs (FIFO) and retries (not before their backoff). A partial index on `(run_at) WHERE status = 'queued'` keeps the claim fast as completed rows pile up.
 
+**Priorities (JQ-25).** `priority` is an int, 0 normal, higher first, -100..100 at the API. To stop a stream of high-priority work from starving old low-priority jobs, the claim has two tiers:
+1. **Starved:** jobs due longer than `jobqueue.priority.max-wait` (5 min), oldest first, ahead of everything else.
+2. **By priority:** the rest of the batch, `ORDER BY priority DESC, run_at`.
+
+Each tier uses its own partial index (`(run_at)` and `(priority DESC, run_at)`), so a claim reads a few index entries instead of sorting every due job by a computed "aged priority" score. Bound: a due job waits at most about max-wait plus the time to drain the starved jobs older than it.
+
 ## 5. Lease, heartbeat and reaper
 
 - Lease: **30 s** (configurable). Heartbeat: every **5 s**, from the worker to the database, extending `lease_expires_at`. Six missed heartbeats before the lease is lost.
