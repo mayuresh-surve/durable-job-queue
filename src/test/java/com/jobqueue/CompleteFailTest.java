@@ -80,6 +80,8 @@ class CompleteFailTest {
         assertThat(row(id)).containsEntry("status", "dead")
                 .containsEntry("attempts", 2)
                 .containsEntry("last_error", "java.io.IOException: SMTP refused");
+        assertThat(jdbc.queryForObject("SELECT run_at <= now() FROM jobs WHERE id = ?", Boolean.class, id))
+                .as("a dead job shows no future retry time").isTrue();
         jdbc.update("UPDATE jobs SET run_at = now() - interval '1 hour' WHERE id = ?", id);
         assertThat(jobQueue.claim("w3", 1)).as("a dead job is never claimed").isEmpty();
     }
