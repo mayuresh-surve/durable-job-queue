@@ -34,11 +34,11 @@ public class JobQueue {
     }
 
     /** What a client may see about a job. The payload is left out: it can be up to 2 MB. */
-    public record JobStatus(UUID id, String type, String status, int attempts, int maxAttempts, String lastError,
+    public record JobStatus(UUID id, String type, String status, int priority, int attempts, int maxAttempts, String lastError,
                             OffsetDateTime runAt, OffsetDateTime createdAt, OffsetDateTime updatedAt) {
     }
 
-    private static final String STATUS_COLUMNS = "id, type, status, attempts, max_attempts, last_error, run_at, created_at, updated_at";
+    private static final String STATUS_COLUMNS = "id, type, status, priority, attempts, max_attempts, last_error, run_at, created_at, updated_at";
 
     public Optional<JobStatus> find(UUID id) {
         return jdbc.sql("SELECT " + STATUS_COLUMNS + " FROM jobs WHERE id = :id")
@@ -84,41 +84,57 @@ public class JobQueue {
     private final JdbcClient jdbc;
     private final Backoff backoff;
     private final Duration lease;
+    private final Duration maxWait; // a job due longer than this is claimed before fresher, higher-priority work
 
-    JobQueue(JdbcClient jdbc, Backoff backoff, @Value("${jobqueue.lease}") Duration lease) {
+    JobQueue(JdbcClient jdbc, Backoff backoff, @Value("${jobqueue.lease}") Duration lease,
+             @Value("${jobqueue.priority.max-wait}") Duration maxWait) {
         this.jdbc = jdbc;
         this.backoff = backoff;
         this.lease = lease;
+        this.maxWait = maxWait;
     }
 
     /**
      * Claims up to {@code batchSize} due jobs for {@code workerId} in one short transaction (design.md §4).
      * Concurrent callers never receive the same job: each row is locked by exactly one of them.
      *
+     * <p>Order (JQ-25): higher priority first, but a job that has been due longer than {@code jobqueue.priority.max-wait}
+     * is "starved" and goes ahead of every fresher job, oldest first. So no job waits much past max-wait however
+     * much higher-priority work keeps arriving. Two tiers, each served by its own partial index, instead of one
+     * ORDER BY over a computed score, which would sort every due row on every claim.
+     *
      * <pre>
-     * WITH next AS (                         -- a CTE that locks rows runs exactly once, so LIMIT holds
-     *   SELECT id FROM jobs
-     *   WHERE status = 'queued'              -- only waiting jobs
-     *     AND run_at <= now()                -- not scheduled or backing off into the future
-     *   ORDER BY run_at                      -- oldest due first (FIFO-ish, no ordering promise)
-     *   LIMIT :batch                         -- at most this many per call
-     *   FOR UPDATE                           -- row-lock what we pick until this transaction commits
-     *   SKIP LOCKED                          -- rows another claimer has locked are skipped, not waited on
+     * WITH starved AS (                        -- tier 1: due for longer than max-wait, oldest first (jobs_claim_idx)
+     *   SELECT id FROM jobs WHERE status = 'queued' AND run_at &lt;= now() - max_wait
+     *   ORDER BY run_at LIMIT :batch FOR UPDATE SKIP LOCKED
+     * ), by_priority AS (                      -- tier 2: the rest of the batch, by priority (jobs_claim_priority_idx)
+     *   SELECT id FROM jobs WHERE status = 'queued' AND run_at &lt;= now()
+     *     AND id NOT IN (SELECT id FROM starved) -- SKIP LOCKED does not skip rows this transaction just locked
+     *   ORDER BY priority DESC, run_at LIMIT :batch - (SELECT count(*) FROM starved) FOR UPDATE SKIP LOCKED
      * )
-     * UPDATE jobs j SET status = 'running', claim_token = gen_random_uuid(), ...   -- new token per row
-     * FROM next WHERE j.id = next.id
-     * RETURNING ...                          -- the claimed rows, in the same round trip
+     * UPDATE jobs ... FROM (starved UNION ALL by_priority) ...   -- running, new token per row, lease, attempts + 1
      * </pre>
+     *
+     * A CTE that takes locks runs exactly once, so each LIMIT holds. FOR UPDATE makes the claim correct;
+     * SKIP LOCKED makes concurrent claimers take different rows instead of queuing behind one another.
      */
     @Transactional
     public List<ClaimedJob> claim(String workerId, int batchSize) {
         return jdbc.sql("""
-                        WITH next AS (
+                        WITH starved AS (
                             SELECT id FROM jobs
-                            WHERE status = 'queued' AND run_at <= now()
+                            WHERE status = 'queued' AND run_at <= now() - :maxWaitMillis * interval '1 millisecond'
                             ORDER BY run_at
                             LIMIT :batch
                             FOR UPDATE SKIP LOCKED
+                        ), by_priority AS (
+                            SELECT id FROM jobs
+                            WHERE status = 'queued' AND run_at <= now() AND id NOT IN (SELECT id FROM starved)
+                            ORDER BY priority DESC, run_at
+                            LIMIT :batch - (SELECT count(*) FROM starved)
+                            FOR UPDATE SKIP LOCKED
+                        ), next AS (
+                            SELECT id FROM starved UNION ALL SELECT id FROM by_priority
                         )
                         UPDATE jobs j SET
                             status = 'running',
@@ -133,13 +149,14 @@ public class JobQueue {
                 .param("batch", batchSize)
                 .param("worker", workerId)
                 .param("leaseMillis", lease.toMillis())
+                .param("maxWaitMillis", maxWait.toMillis())
                 .query(ClaimedJob.class)
                 .list();
     }
 
-    /** Enqueues a job that is due now. See {@link #enqueue(String, JsonNode, String, OffsetDateTime)}. */
+    /** Enqueues a job that is due now, at normal priority. See {@link #enqueue(String, JsonNode, String, OffsetDateTime, int)}. */
     public Enqueued enqueue(String type, JsonNode payload, String idempotencyKey) {
-        return enqueue(type, payload, idempotencyKey, null);
+        return enqueue(type, payload, idempotencyKey, null, 0);
     }
 
     /**
@@ -150,9 +167,10 @@ public class JobQueue {
      * @param runAt when the job becomes claimable (a scheduled job); null or a past time means now.
      *              The claim skips it until then (WHERE run_at &lt;= now()). A past time is clamped to now: the claim
      *              orders by run_at, so an old timestamp would otherwise jump the queue. (greatest() ignores a null.)
+     * @param priority higher is claimed first; 0 is normal, negative is background work (see {@link #claim})
      */
     @Transactional
-    public Enqueued enqueue(String type, JsonNode payload, String idempotencyKey, OffsetDateTime runAt) {
+    public Enqueued enqueue(String type, JsonNode payload, String idempotencyKey, OffsetDateTime runAt, int priority) {
         String json = payload.toString();
         // shortcut: checked after the body is parsed, so a huge request still costs memory; add a body-size limit at the proxy or servlet filter before production
         if (json.getBytes(UTF_8).length > MAX_PAYLOAD_BYTES) {
@@ -161,11 +179,11 @@ public class JobQueue {
 
         // The unique index settles races: of two concurrent inserts with one key, the second waits for the first, then does nothing.
         var inserted = jdbc.sql("""
-                        INSERT INTO jobs (type, payload, idempotency_key, payload_hash, run_at)
-                        VALUES (:type, CAST(:payload AS jsonb), :key, %s, greatest(CAST(:runAt AS timestamptz), now()))
+                        INSERT INTO jobs (type, payload, idempotency_key, payload_hash, run_at, priority)
+                        VALUES (:type, CAST(:payload AS jsonb), :key, %s, greatest(CAST(:runAt AS timestamptz), now()), :priority)
                         ON CONFLICT (type, idempotency_key) DO NOTHING
                         RETURNING id""".formatted(PAYLOAD_HASH))
-                .param("type", type).param("payload", json).param("key", idempotencyKey).param("runAt", runAt)
+                .param("type", type).param("payload", json).param("key", idempotencyKey).param("runAt", runAt).param("priority", priority)
                 .query(UUID.class).optional();
         if (inserted.isPresent()) {
             // Doorbell for idle workers (design.md §4). Postgres delivers it only when this transaction commits,

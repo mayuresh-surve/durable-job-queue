@@ -26,8 +26,12 @@ import tools.jackson.databind.JsonNode;
 @RequestMapping("/jobs")
 class JobController {
 
-    /** runAt is optional: an ISO-8601 time with an offset, e.g. "2027-01-01T09:00:00Z". Absent or past means now. */
-    record EnqueueRequest(@NotBlank @Size(max = 100) String type, JsonNode payload, OffsetDateTime runAt) {
+    /**
+     * runAt is optional: an ISO-8601 time with an offset, e.g. "2027-01-01T09:00:00Z". Absent or past means now.
+     * priority is optional: -100..100, higher is claimed first, absent means 0 (normal).
+     */
+    record EnqueueRequest(@NotBlank @Size(max = 100) String type, JsonNode payload, OffsetDateTime runAt,
+                          @Min(-100) @Max(100) Integer priority) {
         @AssertTrue(message = "payload must be a JSON object")
         boolean isPayloadAnObject() {
             return payload != null && payload.isObject(); // also rejects "payload": null
@@ -48,7 +52,8 @@ class JobController {
     ResponseEntity<EnqueueResponse> enqueue(
             @RequestHeader(name = "Idempotency-Key", required = false) @Size(min = 1, max = 200) String idempotencyKey,
             @Valid @RequestBody EnqueueRequest request) {
-        JobQueue.Enqueued job = jobs.enqueue(request.type(), request.payload(), idempotencyKey, request.runAt());
+        JobQueue.Enqueued job = jobs.enqueue(request.type(), request.payload(), idempotencyKey, request.runAt(),
+                request.priority() == null ? 0 : request.priority());
         return ResponseEntity.status(job.created() ? HttpStatus.CREATED : HttpStatus.OK)
                 .location(URI.create("/jobs/" + job.id()))
                 .body(new EnqueueResponse(job.id(), job.status()));
