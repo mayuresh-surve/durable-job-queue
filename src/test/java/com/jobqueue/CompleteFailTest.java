@@ -44,14 +44,21 @@ class CompleteFailTest {
     }
 
     @Test
-    void failRequeuesWithTheErrorAndTheNextClaimCountsAnotherAttempt() {
+    void failRequeuesWithTheErrorAndBacksOffBeforeTheNextAttempt() {
         UUID id = claimOne();
 
-        assertThat(jobQueue.fail(id, "java.io.IOException: SMTP timeout")).isTrue();
+        assertThat(jobQueue.fail(id, 1, "java.io.IOException: SMTP timeout")).isTrue();
 
         assertThat(row(id)).containsEntry("status", "queued")
                 .containsEntry("attempts", 1)
                 .containsEntry("last_error", "java.io.IOException: SMTP timeout");
+        // After attempt 1: base 5 s with equal jitter, so the retry waits 2.5–5 s.
+        Double waitSeconds = jdbc.queryForObject(
+                "SELECT extract(epoch FROM run_at - now()) FROM jobs WHERE id = ?", Double.class, id);
+        assertThat(waitSeconds).isBetween(2.5, 5.0);
+        assertThat(jobQueue.claim("w2", 1)).as("not claimable during the backoff").isEmpty();
+
+        jdbc.update("UPDATE jobs SET run_at = now() WHERE id = ?", id); // fast-forward past the backoff
         assertThat(jobQueue.claim("w2", 1).getFirst()).satisfies(again -> {
             assertThat(again.id()).isEqualTo(id);
             assertThat(again.attempts()).isEqualTo(2);
@@ -61,7 +68,7 @@ class CompleteFailTest {
     @Test
     void aVeryLongErrorIsCut() {
         UUID id = claimOne();
-        jobQueue.fail(id, "x".repeat(10_000));
+        jobQueue.fail(id, 1, "x".repeat(10_000));
         assertThat((String) row(id).get("last_error")).hasSize(JobQueue.MAX_ERROR_CHARS);
     }
 
@@ -71,7 +78,7 @@ class CompleteFailTest {
         jobQueue.complete(id);
 
         assertThat(jobQueue.complete(id)).isFalse();
-        assertThat(jobQueue.fail(id, "late failure")).isFalse();
+        assertThat(jobQueue.fail(id, 1, "late failure")).isFalse();
         assertThat(row(id)).containsEntry("status", "completed").containsEntry("last_error", null);
     }
 }
