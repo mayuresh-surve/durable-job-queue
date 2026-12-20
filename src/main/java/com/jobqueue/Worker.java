@@ -1,5 +1,7 @@
 package com.jobqueue;
 
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
@@ -44,7 +46,8 @@ class Worker implements SmartLifecycle {
     private final JdbcConnectionDetails db;
     private final int threads;
     private final Duration pollInterval;
-    private final String instanceId = "worker-" + ProcessHandle.current().pid();
+    // locked_by = worker-<host>-<pid>-<n>. The host matters: in a container the pid is always 1, so pid alone repeats across instances.
+    private final String instanceId = "worker-" + hostName() + "-" + ProcessHandle.current().pid();
     private volatile boolean running;
     private volatile Connection listenerConnection;
     private ExecutorService pool;
@@ -138,6 +141,19 @@ class Worker implements SmartLifecycle {
             if (wakeups == seen) {
                 idle.wait(pollInterval.toMillis());
             }
+        }
+    }
+
+    /** Docker sets HOSTNAME to the container id; elsewhere ask the OS. */
+    static String hostName() {
+        String fromEnv = System.getenv("HOSTNAME");
+        if (fromEnv != null && !fromEnv.isBlank()) {
+            return fromEnv;
+        }
+        try {
+            return InetAddress.getLocalHost().getHostName();
+        } catch (UnknownHostException e) {
+            return "unknown-host";
         }
     }
 

@@ -89,7 +89,9 @@ class WorkerTest {
         assertThat(ran.payload().get("to").asString()).isEqualTo("a@example.com");
         Map<String, Object> row = awaitRow(id, "status = 'completed'");
         assertThat(row).containsEntry("attempts", 1);
-        assertThat((String) row.get("locked_by")).startsWith("worker-");
+        assertThat((String) row.get("locked_by"))
+                .startsWith("worker-" + Worker.hostName() + "-" + ProcessHandle.current().pid() + "-");
+        assertThat(row.get("lease_expires_at")).isNotNull();
     }
 
     @Test
