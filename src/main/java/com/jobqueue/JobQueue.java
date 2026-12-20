@@ -149,6 +149,28 @@ public class JobQueue {
         return new Enqueued(existing.id(), existing.status(), false);
     }
 
+    /**
+     * Requeues every running job whose lease has expired: its worker crashed or stopped heartbeating (design.md §5).
+     * A job out of attempts goes to dead instead; the expired lease already counted as an attempt at claim time.
+     * Safe to run from several instances at once: if two reapers hit one row, the second waits for the first's
+     * row lock, then Postgres re-checks the WHERE against the updated row, which is no longer running, so it skips it.
+     * Returns how many jobs it moved.
+     */
+    public int reapExpired() {
+        int moved = jdbc.sql("""
+                        UPDATE jobs SET
+                            status = CASE WHEN attempts >= max_attempts THEN 'dead' ELSE 'queued' END,
+                            last_error = 'lease expired: ' || coalesce(locked_by, 'unknown worker') || ' stopped renewing it',
+                            run_at = now(),
+                            updated_at = now()
+                        WHERE status = 'running' AND lease_expires_at < now()""")
+                .update();
+        if (moved > 0) {
+            jdbc.sql("NOTIFY " + NOTIFY_CHANNEL).update(); // wake idle workers for the requeued jobs
+        }
+        return moved;
+    }
+
     /** Pushes a running job's lease to now + lease (design.md §5). False if the job is no longer running. */
     // shortcut: matches any running row, not this claim; JQ-21 adds the claim_token fence so a stale worker cannot extend another's lease
     public boolean heartbeat(UUID jobId) {

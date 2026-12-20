@@ -1,5 +1,8 @@
 # Loaded on top of src/main/resources/application.yml in tests (config/ wins), changing only these keys.
-# Background workers would steal the rows that other tests insert and claim, so they are off unless a test turns them on.
+# Background workers and the reaper would change rows that other tests insert and check,
+# so they are off unless a test turns them on.
 jobqueue:
   worker:
+    enabled: false
+  reaper:
     enabled: false
