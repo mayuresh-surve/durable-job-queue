@@ -7,6 +7,10 @@ A durable job queue on PostgreSQL: `FOR UPDATE SKIP LOCKED` claims, leases with 
 - Design: [docs/design.md](docs/design.md)
 - Decisions: [docs/decisions.md](docs/decisions.md)
 
+## Tests and coverage
+
+`mvn verify` runs all tests (Docker must be running, for Testcontainers) and fails if line coverage drops under 80%. The report is in `target/site/jacoco/index.html`; CI uploads it as the `coverage-report` artifact.
+
 ## Run locally
 
 ```bash
