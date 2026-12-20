@@ -53,10 +53,12 @@ public class JobQueue {
     }
 
     private final JdbcClient jdbc;
+    private final Backoff backoff;
     private final Duration lease;
 
-    JobQueue(JdbcClient jdbc, @Value("${jobqueue.lease}") Duration lease) {
+    JobQueue(JdbcClient jdbc, Backoff backoff, @Value("${jobqueue.lease}") Duration lease) {
         this.jdbc = jdbc;
+        this.backoff = backoff;
         this.lease = lease;
     }
 
@@ -193,17 +195,20 @@ public class JobQueue {
     }
 
     /**
-     * A failed attempt: running → queued, keeping the error in last_error. attempts was already counted at claim.
+     * A failed attempt: running → queued, keeping the error in last_error, with run_at pushed out by {@link Backoff}
+     * so the claim skips the job until then. {@code attempts} is the claimed job's count (already incremented at claim).
      * False if the job is no longer running; nothing is changed then.
      */
-    // shortcut: retries at once and forever; JQ-17 sets run_at with backoff, JQ-18 moves the job to dead after max_attempts
+    // shortcut: retries forever (at most every cap); JQ-18 moves the job to dead after max_attempts
     // shortcut: matches any running row, not this claim; JQ-21 adds the claim_token fence
-    public boolean fail(UUID jobId, String error) {
+    public boolean fail(UUID jobId, int attempts, String error) {
         return jdbc.sql("""
-                        UPDATE jobs SET status = 'queued', last_error = :error, run_at = now(), updated_at = now()
+                        UPDATE jobs SET status = 'queued', last_error = :error,
+                            run_at = now() + :delayMillis * interval '1 millisecond', updated_at = now()
                         WHERE id = :id AND status = 'running'""")
                 .param("id", jobId)
                 .param("error", error.length() > MAX_ERROR_CHARS ? error.substring(0, MAX_ERROR_CHARS) : error)
+                .param("delayMillis", backoff.delay(attempts).toMillis())
                 .update() == 1;
     }
 

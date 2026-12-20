@@ -208,7 +208,7 @@ class Worker implements SmartLifecycle {
         JobHandler handler = handlers.get(job.type());
         if (handler == null) {
             log.error("no handler for job {} of type {}", job.id(), job.type());
-            recordOutcome(job, queue.fail(job.id(), "no handler for type " + job.type()));
+            recordOutcome(job, queue.fail(job.id(), job.attempts(), "no handler for type " + job.type()));
             return;
         }
         ScheduledFuture<?> heartbeat = heartbeats.scheduleAtFixedRate(
@@ -217,7 +217,7 @@ class Worker implements SmartLifecycle {
             handler.handle(job.id(), json.readTree(job.payload()));
         } catch (Exception e) {
             log.error("job {} of type {} failed on attempt {}", job.id(), job.type(), job.attempts(), e);
-            recordOutcome(job, queue.fail(job.id(), e.toString()));
+            recordOutcome(job, queue.fail(job.id(), job.attempts(), e.toString()));
             return;
         } finally {
             heartbeat.cancel(false);
