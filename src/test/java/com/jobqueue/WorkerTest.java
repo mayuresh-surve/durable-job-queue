@@ -1,8 +1,10 @@
 package com.jobqueue;
 
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.time.OffsetDateTime;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
@@ -143,6 +145,15 @@ class WorkerTest {
 
         assertThat(Handlers.ran.poll(5, SECONDS)).extracting(Ran::jobId).isEqualTo(id);
         assertThat(awaitRow(id, "status = 'completed'")).containsEntry("attempts", 1);
+    }
+
+    @Test
+    void aScheduledJobIsNotRunBeforeItsRunTimeAndRunsOnceDue() throws Exception {
+        UUID id = jobQueue.enqueue("test-record", json.readTree("{}"), null, OffsetDateTime.now().plusSeconds(2)).id();
+
+        // The worker polls every 50 ms here, so it sees the job many times before it is due.
+        assertThat(Handlers.ran.poll(1_200, MILLISECONDS)).as("ran before its run time").isNull();
+        assertThat(Handlers.ran.poll(5, SECONDS)).as("ran once due").extracting(Ran::jobId).isEqualTo(id);
     }
 
     @Test
