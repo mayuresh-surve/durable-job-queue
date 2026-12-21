@@ -201,4 +201,55 @@ class WorkerTest {
 
         assertThat(Handlers.ran.poll(5, SECONDS)).extracting(Ran::jobId).isEqualTo(next);
     }
+    /** Seconds recorded so far by a timer, 0 if it was never registered. */
+    private double seconds(String name, String... tags) {
+        var timer = registry.find(name).tags(tags).timer();
+        return timer == null ? 0 : timer.totalTime(SECONDS);
+    }
+
+    private long count(String name, String... tags) {
+        var timer = registry.find(name).tags(tags).timer();
+        return timer == null ? 0 : timer.count();
+    }
+
+    @Test
+    void claimLatencyIsTimeFromDueToClaimNotQueryTime() throws Exception {
+        double before = seconds(QueueMetrics.CLAIM_LATENCY, "type", "test-record");
+        UUID id = jdbc.queryForObject(
+                "INSERT INTO jobs (type, payload, run_at) VALUES ('test-record', '{}', now() - interval '30 seconds') RETURNING id", UUID.class);
+
+        assertThat(Handlers.ran.poll(5, SECONDS)).extracting(Ran::jobId).isEqualTo(id);
+
+        assertThat(seconds(QueueMetrics.CLAIM_LATENCY, "type", "test-record") - before)
+                .as("it was due 30 s before the worker claimed it").isBetween(30.0, 35.0);
+    }
+
+    @Test
+    void processingLatencyIsTaggedWithTheOutcome() throws Exception {
+        long succeededBefore = count(QueueMetrics.PROCESSING_LATENCY, "type", "test-record", "outcome", "success");
+        long failedBefore = count(QueueMetrics.PROCESSING_LATENCY, "type", "test-fail", "outcome", "failure");
+        UUID failing = enqueue("test-fail", "{}");
+        enqueue("test-record", "{}");
+
+        Handlers.ran.poll(5, SECONDS);
+        awaitRow(failing, "status = 'dead'");
+
+        assertThat(count(QueueMetrics.PROCESSING_LATENCY, "type", "test-record", "outcome", "success") - succeededBefore).isEqualTo(1);
+        assertThat(count(QueueMetrics.PROCESSING_LATENCY, "type", "test-fail", "outcome", "failure") - failedBefore)
+                .as("one per attempt").isEqualTo(4);
+        assertThat(registry.get(QueueMetrics.PROCESSING_LATENCY).tags("type", "test-record").timer().takeSnapshot().histogramCounts())
+                .as("buckets for histogram_quantile in Prometheus").isNotEmpty();
+    }
+
+    @Test
+    void aTypeWithNoHandlerIsLabelledUnknownSoMadeUpTypesCannotMultiplyTimeSeries() throws Exception {
+        long before = count(QueueMetrics.CLAIM_LATENCY, "type", "unknown");
+        UUID id = enqueue("made-up-type-" + UUID.randomUUID(), "{}");
+
+        awaitRow(id, "last_error IS NOT NULL");
+
+        assertThat(count(QueueMetrics.CLAIM_LATENCY, "type", "unknown") - before).isGreaterThanOrEqualTo(1);
+        assertThat(registry.find(QueueMetrics.CLAIM_LATENCY).timers())
+                .noneMatch(t -> t.getId().getTag("type").startsWith("made-up-type-"));
+    }
 }

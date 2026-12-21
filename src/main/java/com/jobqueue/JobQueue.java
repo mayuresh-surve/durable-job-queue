@@ -77,8 +77,9 @@ public class JobQueue {
     }
 
     /** A job a worker now holds. claimToken fences every later write about it (design.md §6). */
+    /** waitedSeconds: from when the job became due (run_at) to this claim, both on the database clock. */
     public record ClaimedJob(UUID id, String type, String payload, UUID claimToken, int attempts, int maxAttempts,
-                             OffsetDateTime leaseExpiresAt) {
+                             OffsetDateTime leaseExpiresAt, double waitedSeconds) {
     }
 
     private final JdbcClient jdbc;
@@ -145,7 +146,7 @@ public class JobQueue {
                             updated_at = now()
                         FROM next WHERE j.id = next.id
                         RETURNING j.id, j.type, j.payload::text AS payload, j.claim_token, j.attempts, j.max_attempts,
-                                  j.lease_expires_at""")
+                                  j.lease_expires_at, extract(epoch FROM now() - j.run_at) AS waited_seconds""")
                 .param("batch", batchSize)
                 .param("worker", workerId)
                 .param("leaseMillis", lease.toMillis())

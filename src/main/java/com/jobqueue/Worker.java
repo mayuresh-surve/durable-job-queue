@@ -22,6 +22,7 @@ import java.util.function.Function;
 import java.util.stream.Collectors;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import org.postgresql.PGConnection;
 import org.postgresql.PGNotification;
 import org.slf4j.Logger;
@@ -64,6 +65,7 @@ class Worker implements SmartLifecycle {
     private ScheduledExecutorService heartbeats; // one thread renews the leases of every running job on this instance
     private final Map<UUID, JobQueue.ClaimedJob> inFlight = new ConcurrentHashMap<>(); // jobs whose handler is running now
     private volatile boolean forcedStop;
+    private final MeterRegistry registry;
     private final Counter retriedAfterFailure; // a failed attempt that went back to queued; one that went dead is not a retry
 
     private final Object idle = new Object();
@@ -83,6 +85,7 @@ class Worker implements SmartLifecycle {
         this.pollInterval = pollInterval;
         this.heartbeatInterval = heartbeatInterval;
         this.shutdownGrace = shutdownGrace;
+        this.registry = registry;
         this.retriedAfterFailure = retries(registry, "handler_failure");
     }
 
@@ -263,6 +266,9 @@ class Worker implements SmartLifecycle {
     private void runInContext(JobQueue.ClaimedJob job) {
         long started = System.nanoTime();
         log.info("claimed job {} of type {}, attempt {} of {}", job.id(), job.type(), job.attempts(), job.maxAttempts());
+        latency(QueueMetrics.CLAIM_LATENCY, "From when a job became due until a worker claimed it", job.type(), Duration.ofMinutes(10))
+                .register(registry)
+                .record(Duration.ofNanos((long) (job.waitedSeconds() * 1e9)));
         JobHandler handler = handlers.get(job.type());
         if (handler == null) {
             log.error("no handler for job {} of type {}", job.id(), job.type());
@@ -276,8 +282,11 @@ class Worker implements SmartLifecycle {
             }
         }, heartbeatInterval.toMillis(), heartbeatInterval.toMillis(), TimeUnit.MILLISECONDS));
         inFlight.put(job.id(), job);
+        long handlerStarted = System.nanoTime();
+        String outcome = "failure";
         try {
             handler.handle(job.id(), json.readTree(job.payload()));
+            outcome = "success";
         } catch (Exception e) {
             if (forcedStop) {
                 // stop() already released this job, then interrupted the handler: not a failure to record
@@ -295,6 +304,12 @@ class Worker implements SmartLifecycle {
         } finally {
             heartbeat.get().cancel(false);
             inFlight.remove(job.id());
+            if (!forcedStop) { // a handler cut off by shutdown says nothing about how long the work takes
+                latency(QueueMetrics.PROCESSING_LATENCY, "How long a handler ran", job.type(), Duration.ofMinutes(30))
+                        .tag("outcome", outcome)
+                        .register(registry)
+                        .record(System.nanoTime() - handlerStarted, TimeUnit.NANOSECONDS);
+            }
         }
         // Outside the try: if complete() itself throws (database down), the job must not be recorded as a handler failure.
         // It stays running and the lease expiry retries it, which at-least-once allows.
@@ -330,6 +345,20 @@ class Worker implements SmartLifecycle {
                     + "It was reaped or claimed by another worker, so it ran more than once.", job.id(), job.claimToken(), ranMillis);
         }
         return recorded;
+    }
+
+    /**
+     * Buckets (not client-side percentiles), so Prometheus computes p50/p99 with histogram_quantile and can add up instances.
+     * The type tag is any type a client sent; only registered handler types become a label, so a flood of made-up
+     * types cannot create unbounded time series.
+     */
+    private Timer.Builder latency(String name, String description, String type, Duration max) {
+        return Timer.builder(name)
+                .description(description)
+                .tag("type", handlers.containsKey(type) ? type : "unknown")
+                .publishPercentileHistogram()
+                .minimumExpectedValue(Duration.ofMillis(1))
+                .maximumExpectedValue(max);
     }
 
     /** fail() requeues the job unless it used its last attempt; only a requeue counts as a retry. */

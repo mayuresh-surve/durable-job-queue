@@ -18,7 +18,7 @@ docker compose up --build
 curl localhost:8080/actuator/health
 ```
 
-If ports 8080 or 5432 are taken, override them: `APP_PORT=8081 PG_PORT=5433 docker compose up --build`.
+If ports 8080, 5432 or 9090 are taken, override them: `APP_PORT=8081 PG_PORT=5433 PROM_PORT=9091 docker compose up --build`.
 
 The app logs one JSON object per line. Every line about a job, its handler's included, carries `jobId`, `jobType` and `attempt`, so a job's whole history is one filter away:
 
@@ -34,5 +34,15 @@ Queue metrics are at `http://localhost:8080/actuator/prometheus`:
 | `jobqueue_oldest_job_age_seconds` | how long the longest-waiting due job has been due |
 | `jobqueue_dead_jobs` | jobs in the dead-letter state |
 | `jobqueue_retries_total{reason}` | requeues for another attempt: `handler_failure` or `lease_expired` |
+| `jobqueue_claim_latency_seconds{type}` | histogram: from when a job became due until a worker claimed it |
+| `jobqueue_processing_latency_seconds{type,outcome}` | histogram: how long the handler ran; `outcome` is `success` or `failure` |
 
 The three gauges are read from the database every 10 s and describe the whole queue, so every instance reports the same value: aggregate them with `max()`, not `sum()`. The retry counter is per instance: use `sum(rate(...))`.
+
+Compose also runs Prometheus at `http://localhost:9090`, scraping the app every 5 s. Percentiles come from the histogram buckets, so they add up across instances:
+
+```promql
+histogram_quantile(0.99, sum by (le) (rate(jobqueue_processing_latency_seconds_bucket{type="sleep"}[1m])))
+```
+
+Only job types with a registered handler become a `type` label; anything else is `unknown`, so clients cannot create unbounded time series.
