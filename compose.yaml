@@ -23,6 +23,7 @@ services:
       DB_URL: jdbc:postgresql://postgres:5432/jobqueue
       DB_USER: jobqueue
       DB_PASSWORD: jobqueue
+      JOBQUEUE_WORKER_ENABLED: ${JOBQUEUE_WORKER_ENABLED:-true}   # set false to run the API without workers (alert demo, JQ-30)
       LOGGING_STRUCTURED_FORMAT_CONSOLE: logstash   # one JSON object per line; MDC keys (jobId, jobType, attempt) are top-level fields
     ports:
       - "${APP_PORT:-8080}:8080"
@@ -34,6 +35,7 @@ services:
     image: prom/prometheus:v3.5.0
     volumes:
       - ./ops/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./ops/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
     ports:
       - "${PROM_PORT:-9090}:9090"
     depends_on:

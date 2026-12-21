@@ -53,3 +53,12 @@ histogram_quantile(0.99, sum by (le) (rate(jobqueue_processing_latency_seconds_b
 ```
 
 Only job types with a registered handler become a `type` label; anything else is `unknown`, so clients cannot create unbounded time series.
+
+**Alerts** (`ops/prometheus/alerts.yml`, firing ones at `http://localhost:9090/alerts`):
+
+| Alert | Fires when |
+|---|---|
+| `JobQueueOldestJobTooOld` | a due job has waited over 2 minutes, for 1 minute: workers are stopped, stuck or far behind |
+| `JobQueueMetricsMissing` | Prometheus cannot scrape the app for 1 minute, which is when the age alert cannot see anything |
+
+`promtool` unit tests in `ops/prometheus/alerts.test.yml` run in CI. To see the age alert fire, run the API without workers: `JOBQUEUE_WORKER_ENABLED=false docker compose up -d app`, enqueue a job, and wait about 3 minutes. Alerts show in Prometheus only; nothing sends notifications (no Alertmanager).

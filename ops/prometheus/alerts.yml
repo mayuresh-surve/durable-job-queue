@@ -1,0 +1,32 @@
+# JQ-30: alert when due jobs stop being picked up. Prometheus evaluates these every 15 s (prometheus.yml);
+# see firing alerts at http://localhost:9090/alerts. Unit tests: alerts.test.yml (run in CI with promtool).
+groups:
+  - name: jobqueue
+    rules:
+      # A due job has waited this long: workers are stopped, stuck, or far behind.
+      # 2 min sits well above a normal burst (a 1,500-job backlog peaked near 25 s with 50 workers) and below
+      # jobqueue.priority.max-wait (5 m). Retries waiting out their backoff are not due, so they never count.
+      # for: 1m skips a single slow spike; a full stall pages about 3 min after the oldest job became due.
+      - alert: JobQueueOldestJobTooOld
+        expr: max(jobqueue_oldest_job_age_seconds) > 120
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "A due job has waited {{ $value | humanizeDuration }} to be claimed"
+          description: >-
+            The oldest due job has not been claimed for over 2 minutes. Check that workers are running
+            (jobqueue.worker.enabled, the app log for "failed to claim") and the queue depth panel.
+
+      # Without this, the alert above goes quiet exactly when every app instance is down:
+      # the age metric comes from the app, and a missing series is never above a threshold.
+      - alert: JobQueueMetricsMissing
+        expr: up{job="jobqueue"} == 0 or absent(up{job="jobqueue"})
+        for: 1m
+        labels:
+          severity: page
+        annotations:
+          summary: "Prometheus cannot scrape the job queue app"
+          description: >-
+            No app instance has answered /actuator/prometheus for over a minute, so JobQueueOldestJobTooOld
+            cannot fire. Treat the queue as stalled until the app is back.

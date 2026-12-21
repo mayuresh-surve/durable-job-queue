@@ -22,6 +22,11 @@ jobs:
       # + the JaCoCo gate: fails if line coverage is under 80% (coverage.minimum in pom.xml).
       - name: Build, test and check coverage
         run: mvn -B verify
+      # Same Prometheus image as compose.yaml, so the rules are checked by the version that runs them.
+      - name: Test alert rules
+        run: >-
+          docker run --rm -v "$PWD/ops/prometheus:/rules:ro" -w /rules --entrypoint promtool
+          prom/prometheus:v3.5.0 test rules alerts.test.yml
       - name: Upload coverage report
         if: always() # most useful when the gate fails
         uses: actions/upload-artifact@v7

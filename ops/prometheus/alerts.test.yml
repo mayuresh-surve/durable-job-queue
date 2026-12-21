@@ -1,0 +1,100 @@
+# promtool test rules ops/prometheus/alerts.test.yml   (CI runs it; see .github/workflows/ci.yml)
+rule_files:
+  - alerts.yml
+evaluation_interval: 15s
+
+tests:
+  # Workers stopped: the oldest due job ages 1 s per second from 0. Over 120 s at 2m15s; firing 1 min later.
+  - interval: 15s
+    input_series:
+      - series: 'jobqueue_oldest_job_age_seconds{instance="app:8080", job="jobqueue"}'
+        values: '0+15x20'           # 0, 15, 30 ... 300 s
+      - series: 'up{instance="app:8080", job="jobqueue"}'
+        values: '1x20'
+    alert_rule_test:
+      - eval_time: 2m               # age 120: not above the threshold yet
+        alertname: JobQueueOldestJobTooOld
+        exp_alerts: []
+      - eval_time: 3m               # above since 2m15s, but not for a full minute yet (pending)
+        alertname: JobQueueOldestJobTooOld
+        exp_alerts: []
+      - eval_time: 3m15s            # above for 1 min: firing
+        alertname: JobQueueOldestJobTooOld
+        exp_alerts:
+          - exp_labels:
+              severity: page
+            exp_annotations:
+              summary: "A due job has waited 3m 15s to be claimed"
+              description: >-
+                The oldest due job has not been claimed for over 2 minutes. Check that workers are running
+                (jobqueue.worker.enabled, the app log for "failed to claim") and the queue depth panel.
+      - eval_time: 3m15s
+        alertname: JobQueueMetricsMissing
+        exp_alerts: []
+
+  # A burst: the age climbs to 100 s and drains. Never over 120 s, so nothing fires.
+  - interval: 15s
+    input_series:
+      - series: 'jobqueue_oldest_job_age_seconds{instance="app:8080", job="jobqueue"}'
+        values: '0 25 50 75 100 0 0 0 0 0 0 0'
+      - series: 'up{instance="app:8080", job="jobqueue"}'
+        values: '1x11'
+    alert_rule_test:
+      - eval_time: 2m45s
+        alertname: JobQueueOldestJobTooOld
+        exp_alerts: []
+
+  # A spike over the threshold that clears within the 1 min "for": pending only, never firing.
+  - interval: 15s
+    input_series:
+      - series: 'jobqueue_oldest_job_age_seconds{instance="app:8080", job="jobqueue"}'
+        values: '130 135 140 0 0 0 0 0 0'
+      - series: 'up{instance="app:8080", job="jobqueue"}'
+        values: '1x8'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: JobQueueOldestJobTooOld
+        exp_alerts: []
+
+  # The app is down: no age series at all. Only the scrape alert can fire.
+  - interval: 15s
+    input_series:
+      - series: 'up{instance="app:8080", job="jobqueue"}'
+        values: '1 1 0 0 0 0 0 0 0'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: JobQueueOldestJobTooOld
+        exp_alerts: []
+      - eval_time: 1m15s            # down since 30s, not yet 1 min
+        alertname: JobQueueMetricsMissing
+        exp_alerts: []
+      - eval_time: 1m30s
+        alertname: JobQueueMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              instance: app:8080
+              job: jobqueue
+            exp_annotations:
+              summary: "Prometheus cannot scrape the job queue app"
+              description: >-
+                No app instance has answered /actuator/prometheus for over a minute, so JobQueueOldestJobTooOld
+                cannot fire. Treat the queue as stalled until the app is back.
+
+  # The target is gone altogether (e.g. service discovery finds no instance): no up series, absent() catches it.
+  - interval: 15s
+    input_series:
+      - series: 'some_other_metric{job="other"}'
+        values: '1x8'
+    alert_rule_test:
+      - eval_time: 1m15s
+        alertname: JobQueueMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: page
+              job: jobqueue
+            exp_annotations:
+              summary: "Prometheus cannot scrape the job queue app"
+              description: >-
+                No app instance has answered /actuator/prometheus for over a minute, so JobQueueOldestJobTooOld
+                cannot fire. Treat the queue as stalled until the app is back.
