@@ -77,4 +77,8 @@ It runs 3 app instances (`APPS`) and, while jobs drain, SIGKILLs a random one ev
 
 It also hits the database every ~20 s (`DB_CHAOS_EVERY`, 0 disables), taking turns between two faults: SIGKILL Postgres, which stays down for 5 s (`DB_DOWN`) and then runs crash recovery, and terminate every open connection. Nothing in the harness helps the app recover: the pool, the listener and the worker loops reconnect on their own, and jobs whose outcome could not be saved run again after their lease expires. The app cannot start while Postgres is down (it exits), so `compose.yaml` restarts it on failure.
 
+![Grafana dashboard during one chaos run with a dashed line at each fault: throughput falls after faults and recovers, the queue drains from 100,000 to 0, and dead jobs stay at 0](docs/images/chaos-run.png)
+
+*One real run: 100,000 jobs on 3 instances. Dashed lines mark 9 worker kills (red), 3 Postgres kills (purple) and 3 dropped-connection faults (orange), added afterwards from the harness log. All jobs completed with exactly one effect each; 409 of them ran more than once.*
+
 **Pass or fail.** The script exits 0 only if every requested job completed with exactly one effect, and the chaos really interrupted work: each enabled fault hit at least once and at least one job ran more than once. So a chaos run too short to be hit fails. Jobs that used up their attempts during faults are replayed through the API and must then complete; the report says how many. Counting starts only after the workers are stopped, so no late write can slip in. A failed run keeps its stack for inspection.
