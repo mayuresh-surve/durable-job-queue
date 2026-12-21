@@ -242,6 +242,21 @@ class WorkerTest {
     }
 
     @Test
+    void claimQueryDurationIsTaggedWithWhetherItFoundAJob() throws Exception {
+        long claimedBefore = count(QueueMetrics.CLAIM_QUERY, "result", "claimed");
+        long emptyBefore = count(QueueMetrics.CLAIM_QUERY, "result", "empty");
+        enqueue("test-record", "{}");
+
+        Handlers.ran.poll(5, SECONDS);
+        Thread.sleep(200); // the idle worker polls every 50 ms, each poll an empty claim
+
+        assertThat(count(QueueMetrics.CLAIM_QUERY, "result", "claimed") - claimedBefore).isEqualTo(1);
+        assertThat(count(QueueMetrics.CLAIM_QUERY, "result", "empty") - emptyBefore).isPositive();
+        assertThat(registry.get(QueueMetrics.CLAIM_QUERY).tags("result", "claimed").timer().takeSnapshot().histogramCounts())
+                .isNotEmpty();
+    }
+
+    @Test
     void aTypeWithNoHandlerIsLabelledUnknownSoMadeUpTypesCannotMultiplyTimeSeries() throws Exception {
         long before = count(QueueMetrics.CLAIM_LATENCY, "type", "unknown");
         UUID id = enqueue("made-up-type-" + UUID.randomUUID(), "{}");

@@ -238,7 +238,7 @@ class Worker implements SmartLifecycle {
         while (running) {
             try {
                 long seen = wakeupsSoFar(); // read before claiming, so a NOTIFY during the claim is not missed
-                List<JobQueue.ClaimedJob> claimed = queue.claim(workerId, 1);
+                List<JobQueue.ClaimedJob> claimed = timedClaim(workerId);
                 if (claimed.isEmpty()) {
                     awaitWork(seen);
                 }
@@ -254,6 +254,30 @@ class Worker implements SmartLifecycle {
                     return;
                 }
             }
+        }
+    }
+
+    /**
+     * How long a claim took as the worker sees it: waiting for a pooled connection plus the query. With 50 workers on a
+     * pool of 10, the wait can dominate; hikaricp_connections_acquire_seconds shows that part alone.
+     * result is claimed, empty (nothing due) or error (e.g. the database is down).
+     */
+    private List<JobQueue.ClaimedJob> timedClaim(String workerId) {
+        long started = System.nanoTime();
+        String result = "error";
+        try {
+            List<JobQueue.ClaimedJob> claimed = queue.claim(workerId, 1);
+            result = claimed.isEmpty() ? "empty" : "claimed";
+            return claimed;
+        } finally {
+            Timer.builder(QueueMetrics.CLAIM_QUERY)
+                    .description("How long a claim took, including the wait for a pooled connection")
+                    .tag("result", result)
+                    .publishPercentileHistogram()
+                    .minimumExpectedValue(Duration.ofNanos(100_000)) // an index lookup on an idle queue is well under 1 ms
+                    .maximumExpectedValue(Duration.ofSeconds(10))
+                    .register(registry)
+                    .record(System.nanoTime() - started, TimeUnit.NANOSECONDS);
         }
     }
 

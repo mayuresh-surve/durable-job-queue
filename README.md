@@ -35,6 +35,7 @@ Queue metrics are at `http://localhost:8080/actuator/prometheus`:
 | `jobqueue_dead_jobs` | jobs in the dead-letter state |
 | `jobqueue_retries_total{reason}` | requeues for another attempt: `handler_failure` or `lease_expired` |
 | `jobqueue_claim_latency_seconds{type}` | histogram: from when a job became due until a worker claimed it |
+| `jobqueue_claim_query_seconds{result}` | histogram: how long a claim took, including the wait for a pooled connection; `result` is `claimed`, `empty` or `error` |
 | `jobqueue_processing_latency_seconds{type,outcome}` | histogram: how long the handler ran; `outcome` is `success` or `failure` |
 
 The three gauges are read from the database every 10 s and describe the whole queue, so every instance reports the same value: aggregate them with `max()`, not `sum()`. The retry counter is per instance: use `sum(rate(...))`.
