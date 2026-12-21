@@ -326,7 +326,7 @@
     {
       "type": "timeseries",
       "title": "Claim query duration",
-      "description": "Claim call duration, including the wait for a pooled connection. The red line is Hikari's longest connection wait over its rolling window (about 2 minutes, so it stays up a while after a spike): when it tracks the empty-claim p99, the pool is the bottleneck, not the query.",
+      "description": "Claim call duration, including the wait for a pooled connection. The average pool wait per connection request is drawn alongside: when it rises with the claim p99, the pool is the bottleneck, not the query.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
@@ -382,8 +382,8 @@
             "uid": "prometheus"
           },
           "refId": "C",
-          "expr": "max(hikaricp_connections_acquire_seconds_max)",
-          "legendFormat": "longest wait for a pooled connection"
+          "expr": "sum(rate(hikaricp_connections_acquire_seconds_sum[$__rate_interval])) / sum(rate(hikaricp_connections_acquire_seconds_count[$__rate_interval]))",
+          "legendFormat": "average wait for a pooled connection"
         }
       ],
       "id": 7

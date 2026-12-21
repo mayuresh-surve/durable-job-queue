@@ -42,6 +42,10 @@ The three gauges are read from the database every 10 s and describe the whole qu
 
 **Dashboard:** open `http://localhost:3000`. Grafana starts with the Prometheus data source and the *Job queue* dashboard already set up (queue depth, oldest job age, dead jobs, throughput, and processing, claim and claim-query latency), and shows it as the home page, read-only, with no login. The dashboard lives in `ops/grafana/dashboards/jobqueue.json`: edit it there, since changes made in the UI are not saved.
 
+![Job queue dashboard in Grafana during a dummy load: two backlogs of sleep jobs drain at about 50 jobs/s while claim latency rises and falls](docs/images/grafana-dashboard.png)
+
+*A dummy load on one instance with 50 workers: 300 echo jobs, then about 900 sleep jobs of 1–3 s with 10 jobs that have no handler, then 1,500 sleep jobs of 1 s, then 300 echo jobs.*
+
 Compose also runs Prometheus at `http://localhost:9090`, scraping the app every 5 s. Percentiles come from the histogram buckets, so they add up across instances:
 
 ```promql
