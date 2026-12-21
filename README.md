@@ -62,3 +62,11 @@ Only job types with a registered handler become a `type` label; anything else is
 | `JobQueueMetricsMissing` | Prometheus cannot scrape the app for 1 minute, which is when the age alert cannot see anything |
 
 `promtool` unit tests in `ops/prometheus/alerts.test.yml` run in CI. To see the age alert fire, run the API without workers: `JOBQUEUE_WORKER_ENABLED=false docker compose up -d app`, enqueue a job, and wait about 3 minutes. Alerts show in Prometheus only; nothing sends notifications (no Alertmanager).
+
+## Chaos harness
+
+```bash
+ops/chaos/run.sh            # 100,000 jobs; or ops/chaos/run.sh 5000
+```
+
+One command: it starts a separate Compose project (`jobqueue-chaos`, ports 18080 and 15432, its own volume), enqueues N `chaos` jobs, waits for them to drain, prints the counts, then removes the stack (`KEEP=1` leaves it up). Each `chaos` job writes one row to `chaos_effects` through `SideEffects.once`, and that table has no unique constraint, so a duplicate effect would show up as two rows. The report separates jobs *run* more than once (allowed: at-least-once) from jobs whose *effect* happened more than once (never allowed).
