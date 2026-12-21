@@ -20,6 +20,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Collectors;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.postgresql.PGConnection;
 import org.postgresql.PGNotification;
 import org.slf4j.Logger;
@@ -62,11 +64,12 @@ class Worker implements SmartLifecycle {
     private ScheduledExecutorService heartbeats; // one thread renews the leases of every running job on this instance
     private final Map<UUID, JobQueue.ClaimedJob> inFlight = new ConcurrentHashMap<>(); // jobs whose handler is running now
     private volatile boolean forcedStop;
+    private final Counter retriedAfterFailure; // a failed attempt that went back to queued; one that went dead is not a retry
 
     private final Object idle = new Object();
     private long wakeups; // guarded by idle; counting wake-ups (not a flag) means one that lands mid-claim is not lost
 
-    Worker(JobQueue queue, List<JobHandler> handlers, JsonMapper json, JdbcConnectionDetails db,
+    Worker(JobQueue queue, List<JobHandler> handlers, JsonMapper json, JdbcConnectionDetails db, MeterRegistry registry,
            @Value("${jobqueue.worker.threads}") int threads,
            @Value("${jobqueue.worker.poll-interval}") Duration pollInterval,
            @Value("${jobqueue.worker.heartbeat-interval}") Duration heartbeatInterval,
@@ -80,6 +83,14 @@ class Worker implements SmartLifecycle {
         this.pollInterval = pollInterval;
         this.heartbeatInterval = heartbeatInterval;
         this.shutdownGrace = shutdownGrace;
+        this.retriedAfterFailure = retries(registry, "handler_failure");
+    }
+
+    static Counter retries(MeterRegistry registry, String reason) {
+        return Counter.builder(QueueMetrics.RETRIES)
+                .description("Jobs sent back to queued for another attempt")
+                .tag("reason", reason)
+                .register(registry);
     }
 
     @Override
@@ -255,7 +266,7 @@ class Worker implements SmartLifecycle {
         JobHandler handler = handlers.get(job.type());
         if (handler == null) {
             log.error("no handler for job {} of type {}", job.id(), job.type());
-            recordOutcome(job, started, queue.fail(job.id(), job.claimToken(), job.attempts(), "no handler for type " + job.type()));
+            recordFailure(job, started, queue.fail(job.id(), job.claimToken(), job.attempts(), "no handler for type " + job.type()));
             return;
         }
         AtomicReference<ScheduledFuture<?>> heartbeat = new AtomicReference<>();
@@ -278,7 +289,7 @@ class Worker implements SmartLifecycle {
                 boolean last = job.attempts() >= job.maxAttempts();
                 log.error("job {} of type {} failed on attempt {} of {}{}", job.id(), job.type(), job.attempts(), job.maxAttempts(),
                         last ? "; no attempts left, moving it to dead" : "", e);
-                recordOutcome(job, started, queue.fail(job.id(), job.claimToken(), job.attempts(), e.toString()));
+                recordFailure(job, started, queue.fail(job.id(), job.claimToken(), job.attempts(), e.toString()));
             }
             return;
         } finally {
@@ -319,6 +330,13 @@ class Worker implements SmartLifecycle {
                     + "It was reaped or claimed by another worker, so it ran more than once.", job.id(), job.claimToken(), ranMillis);
         }
         return recorded;
+    }
+
+    /** fail() requeues the job unless it used its last attempt; only a requeue counts as a retry. */
+    private void recordFailure(JobQueue.ClaimedJob job, long startedNanos, boolean recorded) {
+        if (recordOutcome(job, startedNanos, recorded) && job.attempts() < job.maxAttempts()) {
+            retriedAfterFailure.increment();
+        }
     }
 
     private static long millisSince(long startedNanos) {
