@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Chaos harness (JQ-31): enqueue N "chaos" jobs, let the workers drain them, report what happened.
+# Chaos harness (JQ-31): enqueue N "chaos" jobs, let the workers drain them, check that every job was done once.
 #
 #   ops/chaos/run.sh                 # 100,000 jobs
-#   ops/chaos/run.sh 5000            # fewer jobs
-#   KEEP=1 ops/chaos/run.sh          # leave the chaos stack running afterwards (for inspection)
-#   KILL_EVERY=0 ops/chaos/run.sh    # no worker kills; add DB_CHAOS_EVERY=0 for a plain drain
+#   RUNS=20 ops/chaos/run.sh         # 20 runs in a row, stopping at the first that fails
+#   KEEP=1 ops/chaos/run.sh          # keep the database and logs afterwards (the app itself is stopped)
+#   KILL_EVERY=0 DB_CHAOS_EVERY=0 ops/chaos/run.sh 5000   # a quick plain drain, no chaos
 #
 # While jobs drain, a chaos loop (JQ-32) picks a random app instance every ~KILL_EVERY seconds,
 # SIGKILLs its JVM (docker kill: no shutdown hook, no lease release) and starts it again after
@@ -14,19 +14,31 @@
 # Postgres (down for DB_DOWN seconds, then crash recovery) and terminating every client connection.
 #
 # Runs in its own Compose project (jobqueue-chaos) with its own volume and ports, so it never touches
-# the dev stack's data. Each run starts from an empty database. Exits non-zero only if the run itself
-# fails (stack does not start, jobs do not drain in time); judging the counts is JQ-34's assertion.
+# the dev stack's data. Each run starts from an empty database.
+#
+# Exits 0 only if every requested job completed with exactly one effect, and the chaos really interrupted
+# work (JQ-34). A failed run keeps its stack, so the job that went wrong can be found.
 set -euo pipefail
 
 JOBS=${1:-100000}
-WORK_MILLIS=${WORK_MILLIS:-0}            # per-job work before the effect (ChaosHandler payload.workMillis)
+WORK_MILLIS=${WORK_MILLIS:-100}            # per-job work before the effect (ChaosHandler payload.workMillis)
 TIMEOUT_SECONDS=${TIMEOUT_SECONDS:-1800} # give up if jobs have not drained by then
 KEEP=${KEEP:-0}
+RUNS=${RUNS:-1}
 APPS=${APPS:-3}                          # app instances (each runs the full worker pool)
 KILL_EVERY=${KILL_EVERY:-10}             # mean seconds between kills, randomised to 0.5x-1.5x; 0 = no kills
 RESTART_DELAY=${RESTART_DELAY:-3}        # seconds a killed instance stays down
 DB_CHAOS_EVERY=${DB_CHAOS_EVERY:-20}     # mean seconds between database faults, randomised like KILL_EVERY; 0 = none
 DB_DOWN=${DB_DOWN:-5}                    # seconds a killed Postgres stays down
+
+if (( RUNS > 1 )); then
+  for (( run = 1; run <= RUNS; run++ )); do
+    echo "=== run $run of $RUNS"
+    RUNS=1 "$0" "$@" || { echo "=== stopped: run $run of $RUNS failed"; exit 1; }
+  done
+  echo "=== all $RUNS runs passed"
+  exit 0
+fi
 
 cd "$(dirname "$0")/../.."
 export COMPOSE_PROJECT_NAME=jobqueue-chaos
@@ -37,6 +49,12 @@ export APP_PORT="$APP_BASE_PORT-$(( APP_BASE_PORT + APPS - 1 ))" PG_PORT=${CHAOS
 compose() { docker compose "$@"; }
 sql() { compose exec -T postgres psql -U jobqueue -d jobqueue -v ON_ERROR_STOP=1 -tAc "$1"; }
 log() { echo "$(date +%H:%M:%S)  $*"; }
+fail() { # the stack stays up: its database is the evidence
+  KEEP=1
+  log "FAIL: $*"
+  log "stack kept; remove it with: COMPOSE_PROJECT_NAME=$COMPOSE_PROJECT_NAME docker compose down -v"
+  exit 1
+}
 
 CHAOS_LOG=$(mktemp)
 chaos_pids=()
@@ -108,62 +126,100 @@ started=$(date +%s)
 if (( KILL_EVERY > 0 )); then kill_workers_loop & chaos_pids+=($!); fi
 if (( DB_CHAOS_EVERY > 0 )); then database_loop & chaos_pids+=($!); fi
 
-while :; do
-  # A failed query means the database is down, not that no jobs are left.
-  if counts=$(sql "SELECT
-      count(*) FILTER (WHERE status = 'queued'), count(*) FILTER (WHERE status = 'running'),
-      count(*) FILTER (WHERE status = 'completed'), count(*) FILTER (WHERE status = 'dead')
-      FROM jobs WHERE type = 'chaos'" 2>/dev/null); then
-    IFS='|' read -r queued running completed dead <<<"$counts"
-    log "queued $queued  running $running  completed $completed  dead $dead"
-    (( queued + running == 0 )) && break
-  else
-    log "database unavailable"
-  fi
-  if (( $(date +%s) - started > TIMEOUT_SECONDS )); then log "not drained after ${TIMEOUT_SECONDS}s"; exit 1; fi
-  sleep 5
-done
+# Waits until no job is queued or running; leaves the last counts in queued, running, completed and dead.
+wait_drained() {
+  local waiting_since counts
+  waiting_since=$(date +%s)
+  while :; do
+    # A failed query means the database is down, not that no jobs are left.
+    if counts=$(sql "SELECT
+        count(*) FILTER (WHERE status = 'queued'), count(*) FILTER (WHERE status = 'running'),
+        count(*) FILTER (WHERE status = 'completed'), count(*) FILTER (WHERE status = 'dead')
+        FROM jobs WHERE type = 'chaos'" 2>/dev/null); then
+      IFS='|' read -r queued running completed dead <<<"$counts"
+      log "queued $queued  running $running  completed $completed  dead $dead"
+      (( queued + running == 0 )) && break
+    else
+      log "database unavailable"
+    fi
+    if (( $(date +%s) - waiting_since > TIMEOUT_SECONDS )); then fail "not drained after ${TIMEOUT_SECONDS}s"; fi
+    sleep 5
+  done
+}
+
+wait_drained
 elapsed=$(( $(date +%s) - started ))
 stop_chaos
 count_faults() { grep -c "$1" "$CHAOS_LOG" || true; }
-kills=$(count_faults 'kill -9 app') db_kills=$(count_faults 'kill -9 postgres') db_drops=$(count_faults 'dropped')
+kills=$(count_faults 'kill -9 app') db_kills=$(count_faults 'kill -9 postgres') db_drops=$(count_faults 'dropped [1-9]')
 
-# The loop may have been stopped while Postgres was down; the report needs it back.
-compose start postgres >/dev/null 2>&1
+# Chaos is over. It may have been stopped while a container was down, so bring everything back.
+compose start postgres app >/dev/null 2>&1 || true # checked below
 for _ in $(seq 1 30); do sql "SELECT 1" >/dev/null 2>&1 && break; sleep 1; done
 
-log "report"
-sql "WITH per_job AS (
+# Faults can use up all of a job's attempts. An operator would replay it, so the harness does too, then it must complete.
+replayed=$dead
+if (( dead > 0 )); then
+  for _ in $(seq 1 90); do all_healthy && break; sleep 1; done
+  log "replaying $dead dead jobs"
+  for id in $(sql "SELECT id FROM jobs WHERE type = 'chaos' AND status = 'dead'"); do
+    curl -sf -X POST "localhost:$APP_BASE_PORT/jobs/$id/replay" >/dev/null || fail "could not replay job $id"
+  done
+  wait_drained
+fi
+
+# Stop the workers before counting: a slow handler could still write a duplicate after the count.
+compose stop app >/dev/null 2>&1
+
+# missing_effects compares with the number requested, so a job row that vanished counts as lost too.
+IFS='|' read -r rows completed dead unfinished effect_rows one_effect dup_effects reruns attempts <<<"$(sql "WITH per_job AS (
        SELECT j.id, j.status, j.attempts, count(e.id) AS effects
        FROM jobs j LEFT JOIN chaos_effects e ON e.job_id = j.id
        WHERE j.type = 'chaos'
        GROUP BY j.id, j.status, j.attempts)
      SELECT
-       count(*)                                                      AS enqueued,
-       count(*) FILTER (WHERE status = 'completed')                  AS completed,
-       count(*) FILTER (WHERE status = 'dead')                       AS dead,
-       count(*) FILTER (WHERE status NOT IN ('completed', 'dead'))   AS unfinished,
-       sum(effects)                                                  AS effect_rows,
-       count(*) FILTER (WHERE effects = 1)                           AS jobs_with_one_effect,
-       count(*) FILTER (WHERE effects = 0)                           AS jobs_with_no_effect,
-       count(*) FILTER (WHERE effects > 1)                           AS jobs_with_duplicate_effects,
-       count(*) FILTER (WHERE attempts > 1)                          AS jobs_run_more_than_once,
-       sum(attempts)                                                 AS total_attempts
-     FROM per_job" \
-  | awk -F'|' -v elapsed="$elapsed" -v kills="$kills" -v db_kills="$db_kills" -v db_drops="$db_drops" -v apps="$APPS" '{
-      printf "  %-30s %s\n", "app instances", apps
-      printf "  %-30s %s\n", "worker kill -9s", kills
-      printf "  %-30s %s\n", "postgres kill -9s", db_kills
-      printf "  %-30s %s\n", "times connections dropped", db_drops
-      printf "  %-30s %s\n", "enqueued", $1
-      printf "  %-30s %s\n", "completed", $2
-      printf "  %-30s %s\n", "dead", $3
-      printf "  %-30s %s\n", "unfinished", $4
-      printf "  %-30s %s\n", "effect rows", $5
-      printf "  %-30s %s\n", "jobs with exactly 1 effect", $6
-      printf "  %-30s %s\n", "jobs with no effect (lost)", $7
-      printf "  %-30s %s\n", "jobs with >1 effect (dup)", $8
-      printf "  %-30s %s\n", "jobs run more than once", $9
-      printf "  %-30s %s\n", "total attempts", $10
-      printf "  %-30s %s s (%.0f jobs/s)\n", "drain time", elapsed, (elapsed > 0 ? $1 / elapsed : $1)
-    }'
+       count(*),
+       count(*) FILTER (WHERE status = 'completed'),
+       count(*) FILTER (WHERE status = 'dead'),
+       count(*) FILTER (WHERE status NOT IN ('completed', 'dead')),
+       (SELECT count(*) FROM chaos_effects),
+       count(*) FILTER (WHERE effects = 1),
+       count(*) FILTER (WHERE effects > 1),
+       count(*) FILTER (WHERE attempts > 1),
+       sum(attempts)
+     FROM per_job")"
+lost=$(( JOBS - one_effect - dup_effects ))
+
+log "report"
+line() { printf '  %-30s %s\n' "$1" "$2"; }
+line "app instances" "$APPS"
+line "worker kill -9s" "$kills"
+line "postgres kill -9s" "$db_kills"
+line "times connections dropped" "$db_drops"
+line "jobs requested" "$JOBS"
+line "job rows" "$rows"
+line "completed" "$completed"
+line "dead" "$dead"
+line "unfinished" "$unfinished"
+line "went dead, then replayed" "$replayed"
+line "effect rows" "$effect_rows"
+line "jobs with exactly 1 effect" "$one_effect"
+line "jobs with no effect (lost)" "$lost"
+line "jobs with >1 effect (dup)" "$dup_effects"
+line "jobs run more than once" "$reruns"
+line "total attempts" "$attempts"
+line "drain time" "$elapsed s ($(( JOBS / (elapsed > 0 ? elapsed : 1) )) jobs/s)"
+
+problems=()
+(( rows == JOBS ))        || problems+=("$rows job rows for $JOBS jobs")
+(( completed == JOBS ))   || problems+=("only $completed of $JOBS completed")
+(( lost == 0 ))           || problems+=("$lost lost")
+(( dup_effects == 0 ))    || problems+=("$dup_effects with duplicate effects")
+(( effect_rows == JOBS )) || problems+=("$effect_rows effect rows for $JOBS jobs")
+# A pass means nothing if the chaos never interrupted a job.
+(( KILL_EVERY == 0 || kills > 0 ))        || problems+=("no worker was killed")
+(( DB_CHAOS_EVERY == 0 || db_kills > 0 )) || problems+=("Postgres was never killed")
+(( DB_CHAOS_EVERY == 0 || db_drops > 0 )) || problems+=("connections were never dropped")
+(( (KILL_EVERY == 0 && DB_CHAOS_EVERY == 0) || reruns + replayed > 0 )) || problems+=("no job was interrupted")
+if (( ${#problems[@]} > 0 )); then fail "$(printf '%s; ' "${problems[@]}")"; fi
+log "PASS: all $JOBS jobs completed, each with exactly one effect"
