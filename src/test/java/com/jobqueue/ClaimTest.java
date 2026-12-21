@@ -21,6 +21,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.transaction.support.TransactionTemplate;
 
 /** Not @Transactional: claims must really commit for the concurrency test, so rows are deleted after each test. */
 @SpringBootTest
@@ -32,6 +33,9 @@ class ClaimTest {
 
     @Autowired
     JdbcTemplate jdbc;
+
+    @Autowired
+    TransactionTemplate tx;
 
     @AfterEach
     void cleanUp() {
@@ -126,5 +130,28 @@ class ClaimTest {
         assertThat(claimed).as("total claims, duplicates included").hasSize(jobs);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM jobs WHERE status = 'running' AND attempts = 1", Integer.class))
                 .isEqualTo(jobs);
+    }
+
+    /**
+     * With fresh statistics the planner used to join the claimed ids to jobs with a full table scan, on every claim:
+     * throughput fell about 5x as soon as autovacuum first analyzed a large jobs table.
+     */
+    @Test
+    void aClaimNeverScansTheWholeTableEvenWithFreshStatistics() {
+        jdbc.update("INSERT INTO jobs (type, payload) SELECT 'send-email', '{}' FROM generate_series(1, 20000)");
+        jdbc.execute("ANALYZE jobs");
+
+        // One transaction, so one connection: the counter is per connection and can still hold earlier scans.
+        Long fullScans = tx.execute(status -> {
+            long before = fullScansOfJobs();
+            assertThat(jobQueue.claim("w1", 1)).hasSize(1);
+            return fullScansOfJobs() - before;
+        });
+
+        assertThat(fullScans).as("full scans of jobs in one claim").isZero();
+    }
+
+    private long fullScansOfJobs() {
+        return jdbc.queryForObject("SELECT seq_scan FROM pg_stat_xact_user_tables WHERE relname = 'jobs'", Long.class);
     }
 }

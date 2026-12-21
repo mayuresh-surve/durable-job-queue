@@ -76,6 +76,8 @@ Setting `run_at = now()` on enqueue means one column orders new jobs (FIFO) and 
 
 Each tier uses its own partial index (`(run_at)` and `(priority DESC, run_at)`), so a claim reads a few index entries instead of sorting every due job by a computed "aged priority" score. Bound: a due job waits at most about max-wait plus the time to drain the starved jobs older than it.
 
+The final `UPDATE` picks its rows with `id = ANY(ARRAY(SELECT id FROM next))`, not a join. Tier 2's limit (`batch - count(starved)`) is unknown at planning time, so Postgres guesses 10% of the queue, and once the table has fresh statistics it joined those ids to `jobs` with a full scan on every claim. The array form uses the primary key. `ClaimTest` fails if a claim scans the whole table.
+
 ## 5. Lease, heartbeat and reaper
 
 - Lease: **30 s** (configurable). Heartbeat: every **5 s**, from the worker to the database, extending `lease_expires_at`. Six missed heartbeats before the lease is lost.

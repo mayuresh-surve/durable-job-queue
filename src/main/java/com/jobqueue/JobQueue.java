@@ -113,8 +113,11 @@ public class JobQueue {
      *     AND id NOT IN (SELECT id FROM starved) -- SKIP LOCKED does not skip rows this transaction just locked
      *   ORDER BY priority DESC, run_at LIMIT :batch - (SELECT count(*) FROM starved) FOR UPDATE SKIP LOCKED
      * )
-     * UPDATE jobs ... FROM (starved UNION ALL by_priority) ...   -- running, new token per row, lease, attempts + 1
+     * UPDATE jobs ... WHERE id = ANY(ARRAY(starved UNION ALL by_priority))   -- running, new token per row, lease, attempts + 1
      * </pre>
+     *
+     * <p>ANY(ARRAY(...)), not a join: the planner cannot evaluate tier 2's LIMIT, guesses 10% of the queue, and would
+     * join that many ids to jobs with a full table scan. For an array it assumes few ids and uses the primary key.
      *
      * A CTE that takes locks runs exactly once, so each LIMIT holds. FOR UPDATE makes the claim correct;
      * SKIP LOCKED makes concurrent claimers take different rows instead of queuing behind one another.
@@ -144,7 +147,7 @@ public class JobQueue {
                             lease_expires_at = now() + :leaseMillis * interval '1 millisecond',
                             attempts = j.attempts + 1,
                             updated_at = now()
-                        FROM next WHERE j.id = next.id
+                        WHERE j.id = ANY(ARRAY(SELECT id FROM next))
                         RETURNING j.id, j.type, j.payload::text AS payload, j.claim_token, j.attempts, j.max_attempts,
                                   j.lease_expires_at, extract(epoch FROM now() - j.run_at) AS waited_seconds""")
                 .param("batch", batchSize)
