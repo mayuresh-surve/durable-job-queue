@@ -1,6 +1,10 @@
 # Scrapes the app's /actuator/prometheus (JQ-28). Open http://localhost:9090 (or ${PROM_PORT}) to query.
 global:
   scrape_interval: 5s
+  evaluation_interval: 15s   # how often alert rules run (JQ-30)
+
+rule_files:
+  - alerts.yml
 
 scrape_configs:
   - job_name: jobqueue
