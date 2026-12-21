@@ -70,3 +70,5 @@ ops/chaos/run.sh            # 100,000 jobs; or ops/chaos/run.sh 5000
 ```
 
 One command: it starts a separate Compose project (`jobqueue-chaos`, ports 18080 and 15432, its own volume), enqueues N `chaos` jobs, waits for them to drain, prints the counts, then removes the stack (`KEEP=1` leaves it up). Each `chaos` job writes one row to `chaos_effects` through `SideEffects.once`, and that table has no unique constraint, so a duplicate effect would show up as two rows. The report separates jobs *run* more than once (allowed: at-least-once) from jobs whose *effect* happened more than once (never allowed).
+
+It runs 3 app instances (`APPS`) and, while jobs drain, SIGKILLs a random one every ~10 s (`KILL_EVERY`, 0 disables) with `docker kill`, then starts it again 3 s later (`RESTART_DELAY`). A SIGKILL skips the shutdown hook, so that instance's claimed jobs are released only when their lease expires and the reaper requeues them. Give jobs some work so kills land mid-job: `WORK_MILLIS=100 ops/chaos/run.sh`.
