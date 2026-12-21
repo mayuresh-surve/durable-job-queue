@@ -101,7 +101,7 @@ The final `UPDATE` picks its rows with `id = ANY(ARRAY(SELECT id FROM next))`, n
 - `id` stays in the `WHERE` next to the token because it is the primary key (one index lookup); `claim_token` has no index. `status = 'running'` stays because the token remains on a finished row: without it, a late `fail()` from the same worker could requeue a completed job.
 - **A lease that expired but was not reaped yet is still honoured** (decided 2026-12-20): the token proves ownership, the lease only decides when the reaper may take the job away. No one else can hold the job until the reaper moves it, and that changes the token. Rejecting it would throw away finished work and cause a needless second run.
 - A heartbeat that returns false (job reaped or claimed by someone else) stops the heartbeat; the handler keeps running and its final write is fenced. Duplicate side effects are left to handler idempotency (JQ-23).
-- Fencing protects the jobs row only, not external side effects (see section 1).
+- Fencing protects the jobs row only, not external side effects (see section 1). [break-it-fencing.md](break-it-fencing.md) shows it: with the token check removed, the fencing tests fail but the chaos test still passes, because `SideEffects.once` guards the effect.
 
 ## 7. Retries
 
