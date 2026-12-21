@@ -25,3 +25,14 @@ The app logs one JSON object per line. Every line about a job, its handler's inc
 ```bash
 docker compose logs --no-log-prefix app | grep '^{' | jq -c 'select(.jobId == "<job id>") | {"@timestamp", level, attempt, message}'
 ```
+
+Queue metrics are at `http://localhost:8080/actuator/prometheus`:
+
+| Metric | Meaning |
+|---|---|
+| `jobqueue_queue_depth` | queued jobs that are due now |
+| `jobqueue_oldest_job_age_seconds` | how long the longest-waiting due job has been due |
+| `jobqueue_dead_jobs` | jobs in the dead-letter state |
+| `jobqueue_retries_total{reason}` | requeues for another attempt: `handler_failure` or `lease_expired` |
+
+The three gauges are read from the database every 10 s and describe the whole queue, so every instance reports the same value: aggregate them with `max()`, not `sum()`. The retry counter is per instance: use `sum(rate(...))`.

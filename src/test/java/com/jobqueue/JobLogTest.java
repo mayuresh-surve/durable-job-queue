@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -108,7 +109,7 @@ class JobLogTest {
                 VALUES ('test-log-flaky', '{}', 'running', 2, 2, gen_random_uuid(), 'worker-gone', now() - interval '1 second')
                 RETURNING id""", UUID.class);
 
-        new Reaper(jobQueue).reap(); // the scheduled reaper is off in tests; no attempts left, so it goes dead and no worker here claims it
+        new Reaper(jobQueue, new SimpleMeterRegistry()).reap(); // the scheduled reaper is off in tests; no attempts left, so it goes dead and no worker here claims it
 
         assertThat(linesFor(id)).singleElement().satisfies(e -> {
             assertThat(e.getFormattedMessage()).isEqualTo("reaped job " + id + " of type test-log-flaky: its lease expired on attempt 2; now dead");

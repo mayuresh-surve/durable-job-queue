@@ -4,6 +4,7 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
+import io.micrometer.core.instrument.MeterRegistry;
 import java.time.OffsetDateTime;
 import java.util.Map;
 import java.util.UUID;
@@ -86,6 +87,9 @@ class WorkerTest {
     @Autowired
     JdbcTemplate jdbc;
 
+    @Autowired
+    MeterRegistry registry;
+
     private final JsonMapper json = new JsonMapper();
 
     @AfterEach
@@ -132,6 +136,17 @@ class WorkerTest {
 
         assertThat(row).containsEntry("attempts", 4).containsEntry("max_attempts", 4)
                 .containsEntry("last_error", "java.lang.IllegalStateException: boom");
+    }
+
+    @Test
+    void retriesCountEveryRequeueButNotTheFinalFailure() throws Exception {
+        var retries = registry.get(QueueMetrics.RETRIES).tag("reason", "handler_failure").counter();
+        double before = retries.count();
+        UUID id = enqueue("test-fail", "{}");
+
+        awaitRow(id, "status = 'dead'"); // the counter is bumped on the worker thread before it claims the next attempt
+
+        assertThat(retries.count() - before).as("4 attempts: 3 requeues, then dead").isEqualTo(3);
     }
 
     @Test

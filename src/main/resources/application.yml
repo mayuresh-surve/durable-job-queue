@@ -27,12 +27,14 @@ jobqueue:
   reaper:
     enabled: true
     interval: 30s        # same as the lease, so a crashed job waits at most about lease + interval (design.md §5)
+  metrics:
+    refresh-interval: 10s  # how often one query refreshes the queue gauges (JQ-27); scrapes read the cached values
 
 management:
   endpoints:
     web:
       exposure:
-        include: health
+        include: health, prometheus
   endpoint:
     health:
       show-components: always   # shows "db" so the health check proves Postgres is reachable
