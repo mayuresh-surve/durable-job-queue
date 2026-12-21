@@ -45,7 +45,7 @@ class ReaperTest {
     void requeuesAJobWhoseLeaseExpiredAndSaysWhoHeldIt() {
         UUID id = running("worker-host-1-3", 1, -5);
 
-        assertThat(jobQueue.reapExpired()).isEqualTo(1);
+        assertThat(jobQueue.reapExpired()).hasSize(1);
 
         assertThat(row(id)).containsEntry("status", "queued")
                 .containsEntry("attempts", 1) // counted at claim, not again here
@@ -57,7 +57,7 @@ class ReaperTest {
     void leavesAJobWithALiveLeaseAlone() {
         UUID id = running("w1", 1, 30);
 
-        assertThat(jobQueue.reapExpired()).isZero();
+        assertThat(jobQueue.reapExpired()).isEmpty();
         assertThat(row(id)).containsEntry("status", "running");
     }
 
@@ -93,6 +93,6 @@ class ReaperTest {
         } catch (InterruptedException e) {
             throw new IllegalStateException(e);
         }
-        return jobQueue.reapExpired();
+        return jobQueue.reapExpired().size();
     }
 }
