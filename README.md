@@ -66,11 +66,19 @@ Only job types with a registered handler become a `type` label; anything else is
 ## Chaos harness
 
 ```bash
-ops/chaos/run.sh            # 100,000 jobs; or ops/chaos/run.sh 5000
+ops/chaos/run.sh                                      # 100,000 jobs with chaos
+RUNS=20 ops/chaos/run.sh                              # 20 runs in a row, stopping at the first failure
+KILL_EVERY=0 DB_CHAOS_EVERY=0 ops/chaos/run.sh 5000   # a quick drain without chaos
 ```
 
-One command: it starts a separate Compose project (`jobqueue-chaos`, ports 18080 and 15432, its own volume), enqueues N `chaos` jobs, waits for them to drain, prints the counts, then removes the stack (`KEEP=1` leaves it up). Each `chaos` job writes one row to `chaos_effects` through `SideEffects.once`, and that table has no unique constraint, so a duplicate effect would show up as two rows. The report separates jobs *run* more than once (allowed: at-least-once) from jobs whose *effect* happened more than once (never allowed).
+One command: it starts a separate Compose project (`jobqueue-chaos`, ports 18080 and 15432, its own volume), enqueues N `chaos` jobs, waits for them to drain, checks the counts, then removes the stack (`KEEP=1` keeps its database and logs). Each `chaos` job writes one row to `chaos_effects` through `SideEffects.once`, and that table has no unique constraint, so a duplicate effect would show up as two rows. The report separates jobs *run* more than once (allowed: at-least-once) from jobs whose *effect* happened more than once (never allowed).
 
-It runs 3 app instances (`APPS`) and, while jobs drain, SIGKILLs a random one every ~10 s (`KILL_EVERY`, 0 disables) with `docker kill`, then starts it again 3 s later (`RESTART_DELAY`). A SIGKILL skips the shutdown hook, so that instance's claimed jobs are released only when their lease expires and the reaper requeues them. Give jobs some work so kills land mid-job: `WORK_MILLIS=100 ops/chaos/run.sh`.
+It runs 3 app instances (`APPS`) and, while jobs drain, SIGKILLs a random one every ~10 s (`KILL_EVERY`, 0 disables) with `docker kill`, then starts it again 3 s later (`RESTART_DELAY`). A SIGKILL skips the shutdown hook, so that instance's claimed jobs are released only when their lease expires and the reaper requeues them. Each job works for 100 ms (`WORK_MILLIS`), so kills land mid-job.
 
 It also hits the database every ~20 s (`DB_CHAOS_EVERY`, 0 disables), taking turns between two faults: SIGKILL Postgres, which stays down for 5 s (`DB_DOWN`) and then runs crash recovery, and terminate every open connection. Nothing in the harness helps the app recover: the pool, the listener and the worker loops reconnect on their own, and jobs whose outcome could not be saved run again after their lease expires. The app cannot start while Postgres is down (it exits), so `compose.yaml` restarts it on failure.
+
+![Grafana dashboard during one chaos run with a dashed line at each fault: throughput falls after faults and recovers, the queue drains from 100,000 to 0, and dead jobs stay at 0](docs/images/chaos-run.png)
+
+*One real run: 100,000 jobs on 3 instances. Dashed lines mark 9 worker kills (red), 3 Postgres kills (purple) and 3 dropped-connection faults (orange), added afterwards from the harness log. All jobs completed with exactly one effect each; 409 of them ran more than once.*
+
+**Pass or fail.** The script exits 0 only if every requested job completed with exactly one effect, and the chaos really interrupted work: each enabled fault hit at least once and at least one job ran more than once. So a chaos run too short to be hit fails. Jobs that used up their attempts during faults are replayed through the API and must then complete; the report says how many. Counting starts only after the workers are stopped, so no late write can slip in. A failed run keeps its stack for inspection.
