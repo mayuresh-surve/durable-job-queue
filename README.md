@@ -18,7 +18,7 @@ docker compose up --build
 curl localhost:8080/actuator/health
 ```
 
-If ports 8080, 5432 or 9090 are taken, override them: `APP_PORT=8081 PG_PORT=5433 PROM_PORT=9091 docker compose up --build`.
+If ports 8080, 5432, 9090 or 3000 are taken, override them: `APP_PORT=8081 PG_PORT=5433 PROM_PORT=9091 GRAFANA_PORT=3001 docker compose up --build`.
 
 The app logs one JSON object per line. Every line about a job, its handler's included, carries `jobId`, `jobType` and `attempt`, so a job's whole history is one filter away:
 
@@ -39,6 +39,8 @@ Queue metrics are at `http://localhost:8080/actuator/prometheus`:
 | `jobqueue_processing_latency_seconds{type,outcome}` | histogram: how long the handler ran; `outcome` is `success` or `failure` |
 
 The three gauges are read from the database every 10 s and describe the whole queue, so every instance reports the same value: aggregate them with `max()`, not `sum()`. The retry counter is per instance: use `sum(rate(...))`.
+
+**Dashboard:** open `http://localhost:3000`. Grafana starts with the Prometheus data source and the *Job queue* dashboard already set up (queue depth, oldest job age, dead jobs, throughput, and processing, claim and claim-query latency), and shows it as the home page, read-only, with no login. The dashboard lives in `ops/grafana/dashboards/jobqueue.json`: edit it there, since changes made in the UI are not saved.
 
 Compose also runs Prometheus at `http://localhost:9090`, scraping the app every 5 s. Percentiles come from the histogram buckets, so they add up across instances:
 

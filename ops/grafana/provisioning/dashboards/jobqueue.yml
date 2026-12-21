@@ -1,0 +1,9 @@
+# JQ-29: loads every dashboard JSON in /var/lib/grafana/dashboards at startup.
+apiVersion: 1
+providers:
+  - name: jobqueue
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false    # the JSON in git is the source of truth; edit it there, not in the UI
+    options:
+      path: /var/lib/grafana/dashboards

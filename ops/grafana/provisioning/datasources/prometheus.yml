@@ -1,0 +1,12 @@
+# JQ-29: Grafana reads this at startup, so the data source exists with no clicks.
+apiVersion: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus          # the dashboard refers to this uid
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 5s       # the scrape interval, so $__rate_interval picks a window with enough samples
