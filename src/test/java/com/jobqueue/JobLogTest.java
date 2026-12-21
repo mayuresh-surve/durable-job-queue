@@ -118,6 +118,22 @@ class JobLogTest {
         assertEveryLineNamingTheJobCarriesItsId(id);
     }
 
+    @Test
+    void anOutcomeThatCannotBeSavedIsLoggedUnderTheJobsId() throws Exception {
+        Handlers.failed.set(true); // the handler succeeds first time; only saving 'completed' fails, as if the database went away
+        jdbc.execute("ALTER TABLE jobs ADD CONSTRAINT test_no_completed CHECK (status <> 'completed') NOT VALID");
+        try {
+            UUID id = jobQueue.enqueue("test-log-flaky", new JsonMapper().readTree("{}"), null).id();
+
+            await(e -> e.getFormattedMessage().startsWith("could not record the outcome of job " + id));
+
+            assertEveryLineNamingTheJobCarriesItsId(id);
+            assertThat(events()).extracting(ILoggingEvent::getFormattedMessage).noneMatch(m -> m.contains("failed to claim"));
+        } finally {
+            jdbc.execute("ALTER TABLE jobs DROP CONSTRAINT test_no_completed");
+        }
+    }
+
     /** The other direction: no line that mentions the job in its text is missing the field. */
     private void assertEveryLineNamingTheJobCarriesItsId(UUID id) {
         assertThat(events()).filteredOn(e -> e.getFormattedMessage().contains(id.toString()))

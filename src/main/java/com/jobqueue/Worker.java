@@ -283,7 +283,12 @@ class Worker implements SmartLifecycle {
 
     private void run(JobQueue.ClaimedJob job) {
         try (JobLog.Scope ignored = JobLog.context(job)) { // the handler's own log lines get the job's id too
-            runInContext(job);
+            try {
+                runInContext(job);
+            } catch (Exception e) {
+                // Handler failures are dealt with inside; this is a failed write of the outcome, e.g. the database went away.
+                log.error("could not record the outcome of job {}; it runs again after its lease expires", job.id(), e);
+            }
         }
     }
 
