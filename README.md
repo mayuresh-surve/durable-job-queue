@@ -82,3 +82,5 @@ It also hits the database every ~20 s (`DB_CHAOS_EVERY`, 0 disables), taking tur
 *One real run: 100,000 jobs on 3 instances. Dashed lines mark 9 worker kills (red), 3 Postgres kills (purple) and 3 dropped-connection faults (orange), added afterwards from the harness log. All jobs completed with exactly one effect each; 409 of them ran more than once.*
 
 **Pass or fail.** The script exits 0 only if every requested job completed with exactly one effect, and the chaos really interrupted work: each enabled fault hit at least once and at least one job ran more than once. So a chaos run too short to be hit fails. Jobs that used up their attempts during faults are replayed through the API and must then complete; the report says how many. Counting starts only after the workers are stopped, so no late write can slip in. A failed run keeps its stack for inspection.
+
+[docs/break-it-fencing.md](docs/break-it-fencing.md) records what happens with fencing switched off: the targeted fencing tests fail, but the chaos run still passes, and why.
