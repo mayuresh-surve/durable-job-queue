@@ -2,23 +2,115 @@
 
 [![CI](https://github.com/mayuresh-surve/durable-job-queue/actions/workflows/ci.yml/badge.svg)](https://github.com/mayuresh-surve/durable-job-queue/actions/workflows/ci.yml)
 
-A durable job queue on PostgreSQL: `FOR UPDATE SKIP LOCKED` claims, leases with heartbeats, fencing tokens and retries with backoff. Java 21, Spring Boot.
+A job queue that keeps every job in PostgreSQL, so jobs survive a crash of a worker or of the database. Java 21, Spring Boot.
 
-- Design: [docs/design.md](docs/design.md)
-- Decisions: [docs/decisions.md](docs/decisions.md)
+**Tested by breaking it:** 2,000,000 jobs over 20 runs, with 200 `kill -9`s of workers and 64 of Postgres: no job lost, and no job's effect applied twice. One instance accepts about 12,000 jobs/s and completes about 6,000 no-op jobs/s on a laptop. [How this was measured, and what it doesn't cover](docs/results.md).
+
+## The problem
+
+An app often has to do something *after* a request: send an email, charge a card, build a report. Doing it in a background thread loses the work when the process dies. Handing it to a separate broker leaves a gap: the order commits but the message is never sent, or the message goes out for an order that rolled back.
+
+Here a job is a row in the same Postgres as your data:
+
+- **Enqueue inside your transaction.** `jobQueue.enqueue(...)` joins the caller's Spring transaction, so the order and its job commit together or not at all. Callers without that database use `POST /jobs`, which does not give this guarantee.
+- **Crashes are recovered.** A worker holds a job on a 30 s lease that it keeps renewing. If it dies, the job goes back in the queue, within about 60 s by default.
+- **At-least-once delivery.** A job can run more than once, so handlers must be idempotent. `SideEffects.once` does that for writes to the same database.
+
+It also has retries with backoff, a dead-letter list with replay, scheduled jobs, priorities and idempotency keys. If you need event replay, fan-out to many consumers or strict ordering, use Kafka or similar instead ([why Postgres here](docs/decisions.md)).
+
+## How it works
+
+```mermaid
+flowchart LR
+    client["HTTP client"] -->|"POST /jobs"| api
+    service["Service on the same database"] -->|"jobQueue.enqueue() in its own transaction"| jobs
+
+    subgraph app["App instance (run as many as you like)"]
+        api["REST API"]
+        listener["Listener"]
+        workers["Workers (50 threads)"]
+        handler["Your JobHandler"]
+        reaper["Reaper (every 30 s)"]
+    end
+
+    subgraph pg["PostgreSQL"]
+        jobs[("jobs table")]
+    end
+
+    api -->|"insert, then NOTIFY"| jobs
+    jobs -.->|"NOTIFY"| listener
+    listener -.->|"wakes"| workers
+    workers -->|"1. claim: SKIP LOCKED"| jobs
+    workers -->|"2. run"| handler
+    workers -->|"3. heartbeat, then complete or fail"| jobs
+    reaper -->|"requeue expired leases"| jobs
+```
+
+1. **Claim.** A worker takes one due job with `FOR UPDATE SKIP LOCKED`, so workers never block each other or take the same row. It marks the job `running` with a lease and a new random claim token, and commits.
+2. **Run.** The handler runs with no transaction open, while a heartbeat renews the lease every 5 s.
+3. **Finish.** The worker marks the job `completed`, or `queued` again after a backoff, or `dead` once 4 attempts are used. Every one of these writes checks the claim token, so a stalled worker that lost its job cannot overwrite the new owner's result (fencing).
+
+`NOTIFY` only wakes idle workers sooner; they also poll every 5 s, so a missed one costs time, not jobs.
+
+More detail: [design](docs/design.md) · [decisions and trade-offs](docs/decisions.md) · [results](docs/results.md) · [what fencing does and doesn't protect](docs/break-it-fencing.md)
+
+## Run it
+
+You need Git, `curl` and Docker with Compose, running; no Java. The first build downloads images and libraries.
+
+```bash
+git clone https://github.com/mayuresh-surve/durable-job-queue.git
+cd durable-job-queue
+docker compose up -d --build
+curl -s --retry 60 --retry-delay 1 --retry-all-errors localhost:8080/actuator/health   # waits for the app: "status":"UP"
+```
+
+If ports 8080, 5432, 9090 or 3000 are taken, choose others: `APP_PORT=8081 PG_PORT=5433 PROM_PORT=9091 GRAFANA_PORT=3001 docker compose up -d --build`, and use them below too.
+
+**Run a job.** `sleep` is a sample handler that sleeps for the given seconds:
+
+```bash
+job=$(curl -s localhost:8080/jobs -H 'Content-Type: application/json' \
+  -d '{"type": "sleep", "payload": {"seconds": 10}}' | sed 's/.*"id":"\([^"]*\)".*/\1/')
+curl -s localhost:8080/jobs/$job   # "status":"running","attempts":1
+```
+
+**Now kill the worker while it runs one.** Start another job the same way, kill the app with SIGKILL, and bring it back:
+
+```bash
+job=$(curl -s localhost:8080/jobs -H 'Content-Type: application/json' \
+  -d '{"type": "sleep", "payload": {"seconds": 10}}' | sed 's/.*"id":"\([^"]*\)".*/\1/')
+sleep 1
+docker compose kill app
+docker compose up -d app
+until curl -s localhost:8080/jobs/$job | grep '"status":"completed"'; do sleep 2; done   # up to about 75 s
+```
+
+The job ends `completed` with `"attempts":2`: the first run died with the worker, its lease ran out, the reaper requeued it, and it ran again.
+
+Then open the [Grafana dashboard](http://localhost:3000) (no login). To stop everything and delete its data: `docker compose down -v`.
+
+### API
+
+| Request | What it does |
+|---|---|
+| `POST /jobs` | enqueue: `type` and `payload` (a JSON object), optional `runAt` (ISO-8601 with an offset) and `priority` (-100 to 100, higher first). With an `Idempotency-Key` header, repeating a request returns the same job, and a different payload under that key gets a 409 |
+| `GET /jobs/{id}` | status, attempts and last error |
+| `GET /jobs/dead` | dead-letter list, latest first (`?limit=`, default 50) |
+| `POST /jobs/{id}/replay` | put a dead job back in the queue with fresh attempts |
+
+To add a job type, make a Spring bean that implements [`JobHandler`](src/main/java/com/jobqueue/JobHandler.java); the samples are [`echo`](src/main/java/com/jobqueue/EchoHandler.java) and [`sleep`](src/main/java/com/jobqueue/SleepHandler.java).
+
+### Not production-ready yet
+
+- No endpoint has authentication, including replay.
+- Finished jobs are never deleted, so the table keeps growing. The [design](docs/design.md#10-cleanup) describes a cleanup job that isn't built.
 
 ## Tests and coverage
 
 `mvn verify` runs all tests (Docker must be running, for Testcontainers) and fails if line coverage drops under 80%. The report is in `target/site/jacoco/index.html`; CI uploads it as the `coverage-report` artifact.
 
-## Run locally
-
-```bash
-docker compose up --build
-curl localhost:8080/actuator/health
-```
-
-If ports 8080, 5432, 9090 or 3000 are taken, override them: `APP_PORT=8081 PG_PORT=5433 PROM_PORT=9091 GRAFANA_PORT=3001 docker compose up --build`.
+## Logs, metrics and alerts
 
 The app logs one JSON object per line. Every line about a job, its handler's included, carries `jobId`, `jobType` and `attempt`, so a job's whole history is one filter away:
 
@@ -62,10 +154,6 @@ Only job types with a registered handler become a `type` label; anything else is
 | `JobQueueMetricsMissing` | Prometheus cannot scrape the app for 1 minute, which is when the age alert cannot see anything |
 
 `promtool` unit tests in `ops/prometheus/alerts.test.yml` run in CI. To see the age alert fire, run the API without workers: `JOBQUEUE_WORKER_ENABLED=false docker compose up -d app`, enqueue a job, and wait about 3 minutes. Alerts show in Prometheus only; nothing sends notifications (no Alertmanager).
-
-## Results
-
-Measured numbers from the chaos harness and both benchmarks, with the machine they ran on and how to rerun and compare, are in [docs/results.md](docs/results.md).
 
 ## Enqueue benchmark
 
