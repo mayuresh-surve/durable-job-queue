@@ -57,6 +57,7 @@ class Worker implements SmartLifecycle {
     private final Duration pollInterval;
     private final Duration heartbeatInterval;
     private final Duration shutdownGrace;
+    private final int dbReplyTimeoutSeconds;
     // locked_by = worker-<host>-<pid>-<n>. The host matters: in a container the pid is always 1, so pid alone repeats across instances.
     private final String instanceId = "worker-" + hostName() + "-" + ProcessHandle.current().pid();
     private volatile boolean running;
@@ -66,6 +67,7 @@ class Worker implements SmartLifecycle {
     private final Map<UUID, JobQueue.ClaimedJob> inFlight = new ConcurrentHashMap<>(); // jobs whose handler is running now
     private volatile boolean forcedStop;
     private final MeterRegistry registry;
+    private final Counter fenced;
     private final Counter retriedAfterFailure; // a failed attempt that went back to queued; one that went dead is not a retry
 
     private final Object idle = new Object();
@@ -75,7 +77,8 @@ class Worker implements SmartLifecycle {
            @Value("${jobqueue.worker.threads}") int threads,
            @Value("${jobqueue.worker.poll-interval}") Duration pollInterval,
            @Value("${jobqueue.worker.heartbeat-interval}") Duration heartbeatInterval,
-           @Value("${jobqueue.worker.shutdown-grace}") Duration shutdownGrace) {
+           @Value("${jobqueue.worker.shutdown-grace}") Duration shutdownGrace,
+           @Value("${jobqueue.db.reply-timeout-seconds}") int dbReplyTimeoutSeconds) {
         this.queue = queue;
         // toMap throws on a duplicate key, so two handlers for one type fail at startup, not at run time.
         this.handlers = handlers.stream().collect(Collectors.toMap(JobHandler::type, Function.identity()));
@@ -85,8 +88,12 @@ class Worker implements SmartLifecycle {
         this.pollInterval = pollInterval;
         this.heartbeatInterval = heartbeatInterval;
         this.shutdownGrace = shutdownGrace;
+        this.dbReplyTimeoutSeconds = dbReplyTimeoutSeconds;
         this.registry = registry;
         this.retriedAfterFailure = retries(registry, "handler_failure");
+        this.fenced = Counter.builder(QueueMetrics.FENCED)
+                .description("Outcomes dropped because the job was no longer this worker's")
+                .register(registry);
     }
 
     static Counter retries(MeterRegistry registry, String reason) {
@@ -155,6 +162,7 @@ class Worker implements SmartLifecycle {
         props.setProperty("user", db.getUsername());
         props.setProperty("password", db.getPassword());
         props.setProperty("ApplicationName", LISTENER_APP_NAME);
+        props.setProperty("socketTimeout", String.valueOf(dbReplyTimeoutSeconds));
         while (running) {
             try (Connection connection = DriverManager.getConnection(db.getJdbcUrl(), props)) {
                 listenerConnection = connection;
@@ -168,6 +176,9 @@ class Worker implements SmartLifecycle {
                     PGNotification[] notifications = pg.getNotifications((int) pollInterval.toMillis());
                     if (notifications != null && notifications.length > 0) {
                         wakeWorkers();
+                    } else if (!connection.isValid(dbReplyTimeoutSeconds)) {
+                        // silence looks the same whether the queue is quiet or the network is gone, so ask
+                        throw new SQLException("listener connection no longer answers");
                     }
                 }
             } catch (SQLException e) {
@@ -351,7 +362,7 @@ class Worker implements SmartLifecycle {
      * Renews the lease. Returns false only when the job is no longer ours (reaped or claimed by someone else);
      * the handler keeps running and fencing rejects its final write. A database error is logged and retried.
      */
-    // shortcut: a worker whose heartbeats keep failing goes on running its handler; design.md §5's deadline (stop at last renewal + lease − one interval) is not built yet
+    // A worker whose heartbeats keep failing goes on running its handler, by decision: design.md §5
     private boolean beat(JobQueue.ClaimedJob job) {
         try (JobLog.Scope ignored = JobLog.context(job)) { // runs on the heartbeat thread, which has no context of its own
             if (!queue.heartbeat(job.id(), job.claimToken())) {
@@ -367,8 +378,9 @@ class Worker implements SmartLifecycle {
     }
 
     /** design.md §6: a fenced write means this job ran more than once; drop the outcome and say so. */
-    private static boolean recordOutcome(JobQueue.ClaimedJob job, long startedNanos, boolean recorded) {
+    private boolean recordOutcome(JobQueue.ClaimedJob job, long startedNanos, boolean recorded) {
         if (!recorded) {
+            fenced.increment();
             long ranMillis = millisSince(startedNanos);
             log.warn("fenced: job {} (claim token {}) is no longer ours after its handler ran {} ms; outcome dropped. "
                     + "It was reaped or claimed by another worker, so it ran more than once.", job.id(), job.claimToken(), ranMillis);

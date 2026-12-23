@@ -79,6 +79,20 @@ class WorkerTest {
                 }
             };
         }
+
+        /** While it runs, its job is claimed by someone else: what a worker cut off from the database for a whole lease finds. */
+        @Bean
+        JobHandler losesItsJobHandler(JdbcTemplate jdbc) {
+            return new JobHandler() {
+                public String type() {
+                    return "test-lost";
+                }
+
+                public void handle(UUID jobId, JsonNode payload) {
+                    jdbc.update("UPDATE jobs SET claim_token = gen_random_uuid(), locked_by = 'worker-B', attempts = 2 WHERE id = ?", jobId);
+                }
+            };
+        }
     }
 
     @Autowired
@@ -147,6 +161,20 @@ class WorkerTest {
         awaitRow(id, "status = 'dead'"); // the counter is bumped on the worker thread before it claims the next attempt
 
         assertThat(retries.count() - before).as("4 attempts: 3 requeues, then dead").isEqualTo(3);
+    }
+
+    @Test
+    void anOutcomeOfAJobTakenOverByAnotherWorkerIsDroppedAndCounted() throws Exception {
+        var fenced = registry.get(QueueMetrics.FENCED).counter();
+        double before = fenced.count();
+        UUID lost = enqueue("test-lost", "{}");
+        UUID next = enqueue("test-record", "{}");
+
+        // One worker thread: once it runs the next job, it is done with the lost one.
+        assertThat(Handlers.ran.poll(5, SECONDS)).extracting(Ran::jobId).isEqualTo(next);
+        assertThat(fenced.count() - before).isEqualTo(1);
+        assertThat(jdbc.queryForMap("SELECT status, locked_by, attempts FROM jobs WHERE id = ?", lost))
+                .containsEntry("status", "running").containsEntry("locked_by", "worker-B").containsEntry("attempts", 2);
     }
 
     @Test
