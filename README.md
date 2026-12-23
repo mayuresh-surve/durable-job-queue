@@ -63,6 +63,15 @@ Only job types with a registered handler become a `type` label; anything else is
 
 `promtool` unit tests in `ops/prometheus/alerts.test.yml` run in CI. To see the age alert fire, run the API without workers: `JOBQUEUE_WORKER_ENABLED=false docker compose up -d app`, enqueue a job, and wait about 3 minutes. Alerts show in Prometheus only; nothing sends notifications (no Alertmanager).
 
+## Enqueue benchmark
+
+```bash
+ops/bench/enqueue.sh                                   # 1, 10, 50, 100 and 200 concurrent clients, 30 s each
+VUS_STEPS="10 100" DURATION_SECONDS=60 ops/bench/enqueue.sh
+```
+
+Measures how many jobs per second `POST /jobs` accepts. It starts its own Compose project (`jobqueue-bench`, ports 28080 and 25432) with workers off, warms up for 15 s, then runs [k6](https://k6.io) in Docker (pinned to 2.4.0) at each concurrency level. Each step reports jobs/s, p50, p95 and p99 latency, errors and CPU at the midpoint. A step is marked INVALID, and the script exits non-zero, if the new database rows don't match k6's count of 201 responses, or if k6's measured run time differs from the host's clock by more than 2 s, which happens if the Mac sleeps mid-run. Keep the machine awake while it runs (`caffeinate -is` on a Mac). k6 runs on the same machine, so it competes for CPU with the app and Postgres.
+
 ## Chaos harness
 
 ```bash
