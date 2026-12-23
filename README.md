@@ -21,29 +21,21 @@ It also has retries with backoff, a dead-letter list with replay, scheduled jobs
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TB
     client["HTTP client"] -->|"POST /jobs"| api
-    service["Service on the same database"] -->|"jobQueue.enqueue() in its own transaction"| jobs
-
     subgraph app["App instance (run as many as you like)"]
         api["REST API"]
-        listener["Listener"]
-        workers["Workers (50 threads)"]
+        workers["Workers<br/>50 threads"]
         handler["Your JobHandler"]
-        reaper["Reaper (every 30 s)"]
+        reaper["Reaper<br/>every 30 s"]
+        workers -->|"run"| handler
     end
-
-    subgraph pg["PostgreSQL"]
-        jobs[("jobs table")]
-    end
-
-    api -->|"insert, then NOTIFY"| jobs
-    jobs -.->|"NOTIFY"| listener
-    listener -.->|"wakes"| workers
-    workers -->|"1. claim: SKIP LOCKED"| jobs
-    workers -->|"2. run"| handler
-    workers -->|"3. heartbeat, then complete or fail"| jobs
-    reaper -->|"requeue expired leases"| jobs
+    service["Service on the<br/>same database"]
+    api -->|"insert"| jobs
+    service -->|"insert in its<br/>own transaction"| jobs
+    workers <-->|"claim, heartbeat,<br/>finish"| jobs
+    reaper -->|"requeue<br/>expired leases"| jobs
+    jobs[("PostgreSQL<br/>jobs table")]
 ```
 
 1. **Claim.** A worker takes one due job with `FOR UPDATE SKIP LOCKED`, so workers never block each other or take the same row. It marks the job `running` with a lease and a new random claim token, and commits.
