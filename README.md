@@ -63,6 +63,10 @@ Only job types with a registered handler become a `type` label; anything else is
 
 `promtool` unit tests in `ops/prometheus/alerts.test.yml` run in CI. To see the age alert fire, run the API without workers: `JOBQUEUE_WORKER_ENABLED=false docker compose up -d app`, enqueue a job, and wait about 3 minutes. Alerts show in Prometheus only; nothing sends notifications (no Alertmanager).
 
+## Results
+
+Measured numbers from the chaos harness and both benchmarks, with the machine they ran on and how to rerun and compare, are in [docs/results.md](docs/results.md).
+
 ## Enqueue benchmark
 
 ```bash
