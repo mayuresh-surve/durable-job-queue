@@ -27,6 +27,8 @@ jobqueue:
   reaper:
     enabled: true
     interval: 30s        # same as the lease, so a crashed job waits at most about lease + interval (design.md §5)
+  notify:
+    min-interval: 10ms   # at most one NOTIFY per instance this often, however many jobs arrive (JQ-36)
   metrics:
     refresh-interval: 10s  # how often one query refreshes the queue gauges (JQ-27); scrapes read the cached values
 

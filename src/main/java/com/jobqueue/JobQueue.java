@@ -71,7 +71,7 @@ public class JobQueue {
                 .query(JobStatus.class)
                 .optional();
         if (replayed.isPresent()) {
-            jdbc.sql("NOTIFY " + NOTIFY_CHANNEL).update(); // delivered on commit, like enqueue
+            notifier.jobsAdded(); // after commit, like enqueue
         }
         return replayed;
     }
@@ -86,10 +86,12 @@ public class JobQueue {
     private final Backoff backoff;
     private final Duration lease;
     private final Duration maxWait; // a job due longer than this is claimed before fresher, higher-priority work
+    private final JobNotifier notifier;
 
-    JobQueue(JdbcClient jdbc, Backoff backoff, @Value("${jobqueue.lease}") Duration lease,
+    JobQueue(JdbcClient jdbc, Backoff backoff, JobNotifier notifier, @Value("${jobqueue.lease}") Duration lease,
              @Value("${jobqueue.priority.max-wait}") Duration maxWait) {
         this.jdbc = jdbc;
+        this.notifier = notifier;
         this.backoff = backoff;
         this.lease = lease;
         this.maxWait = maxWait;
@@ -190,9 +192,9 @@ public class JobQueue {
                 .param("type", type).param("payload", json).param("key", idempotencyKey).param("runAt", runAt).param("priority", priority)
                 .query(UUID.class).optional();
         if (inserted.isPresent()) {
-            // Doorbell for idle workers (design.md §4). Postgres delivers it only when this transaction commits,
-            // so no worker wakes for a job it cannot see yet; a rolled-back enqueue sends nothing.
-            jdbc.sql("NOTIFY " + NOTIFY_CHANNEL).update();
+            // Doorbell for idle workers (design.md §4), rung after this transaction commits, so no worker wakes
+            // for a job it cannot see yet and a rolled-back enqueue rings nothing. Not a NOTIFY in this transaction: see JobNotifier.
+            notifier.jobsAdded();
             return new Enqueued(inserted.get(), "queued", true);
         }
 
@@ -234,7 +236,7 @@ public class JobQueue {
                 .query(Reaped.class)
                 .list();
         if (!moved.isEmpty()) {
-            jdbc.sql("NOTIFY " + NOTIFY_CHANNEL).update(); // wake idle workers for the requeued jobs
+            notifier.jobsAdded(); // wake idle workers for the requeued jobs
         }
         return moved;
     }
@@ -268,7 +270,7 @@ public class JobQueue {
                 .param("token", claimToken)
                 .update() == 1;
         if (released) {
-            jdbc.sql("NOTIFY " + NOTIFY_CHANNEL).update(); // another instance can take it at once
+            notifier.jobsAdded(); // another instance can take it at once
         }
         return released;
     }
