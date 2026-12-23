@@ -49,6 +49,7 @@ export APP_PORT="$APP_BASE_PORT-$(( APP_BASE_PORT + APPS - 1 ))" PG_PORT=${CHAOS
 compose() { docker compose "$@"; }
 sql() { compose exec -T postgres psql -U jobqueue -d jobqueue -v ON_ERROR_STOP=1 -tAc "$1"; }
 log() { echo "$(date +%H:%M:%S)  $*"; }
+source ops/env.sh
 fail() { # the stack stays up: its database is the evidence
   KEEP=1
   log "FAIL: $*"
@@ -82,6 +83,7 @@ all_healthy() {
 for _ in $(seq 1 90); do all_healthy && break; sleep 1; done
 all_healthy || { log "app instances did not all become healthy"; compose logs app | tail -30; exit 1; }
 log "$APPS app instances healthy"
+print_env "jobs $JOBS, $APPS app instances, work $WORK_MILLIS ms per job, worker kill every ~${KILL_EVERY} s, database fault every ~${DB_CHAOS_EVERY} s (down ${DB_DOWN} s)"
 
 # Sleeps 0.5x-1.5x of $1 seconds.
 jittered_sleep() { sleep "$(awk -v m="$1" -v r="$RANDOM" 'BEGIN { printf "%.1f", m * (0.5 + r / 32767) }')"; }
