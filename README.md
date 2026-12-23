@@ -72,6 +72,15 @@ VUS_STEPS="10 100" DURATION_SECONDS=60 ops/bench/enqueue.sh
 
 Measures how many jobs per second `POST /jobs` accepts. It starts its own Compose project (`jobqueue-bench`, ports 28080 and 25432) with workers off, warms up for 15 s, then runs [k6](https://k6.io) in Docker (pinned to 2.4.0) at each concurrency level. Each step reports jobs/s, p50, p95 and p99 latency, errors and CPU at the midpoint. A step is marked INVALID, and the script exits non-zero, if the new database rows don't match k6's count of 201 responses, or if k6's measured run time differs from the host's clock by more than 2 s, which happens if the Mac sleeps mid-run. Keep the machine awake while it runs (`caffeinate -is` on a Mac). k6 runs on the same machine, so it competes for CPU with the app and Postgres.
 
+## Claim benchmark
+
+```bash
+ops/bench/claim.sh                                     # 1, 5, 10, 25, 50 and 100 workers, 20 s each
+WORKER_STEPS="10 50" WINDOW_SECONDS=30 ops/bench/claim.sh
+```
+
+Measures how many jobs per second one app instance claims and completes, and how long a claim takes, by worker count. It inserts a backlog of 2 million `echo` jobs (`BACKLOG`) into its own Compose project, then for each worker count restarts the app with that many worker threads (`JOBQUEUE_WORKER_THREADS`), waits 5 s, and counts the jobs completed in the next 20 s by the host's clock. Claim latency is the claim call as the worker sees it, waiting for a pooled connection plus the query, taken from the app's `jobqueue_claim_query_seconds` histogram for that window only. The run is marked INVALID if the backlog runs out. The jobs do no work, so this measures the queue's own overhead; real jobs hold a worker longer, so more workers pay off.
+
 ## Chaos harness
 
 ```bash

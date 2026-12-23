@@ -25,6 +25,7 @@ services:
       DB_USER: jobqueue
       DB_PASSWORD: jobqueue
       JOBQUEUE_WORKER_ENABLED: ${JOBQUEUE_WORKER_ENABLED:-true}   # set false to run the API without workers (alert demo, JQ-30)
+      JOBQUEUE_WORKER_THREADS: ${JOBQUEUE_WORKER_THREADS:-50}     # worker threads per instance (claim benchmark, JQ-37)
       LOGGING_STRUCTURED_FORMAT_CONSOLE: logstash   # one JSON object per line; MDC keys (jobId, jobType, attempt) are top-level fields
     ports:
       - "${APP_PORT:-8080}:8080"
