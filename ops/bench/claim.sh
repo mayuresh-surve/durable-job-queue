@@ -24,6 +24,7 @@ export COMPOSE_PROJECT_NAME=jobqueue-bench APP_PORT=${BENCH_APP_PORT:-28080} PG_
 compose() { docker compose "$@"; }
 sql() { compose exec -T postgres psql -U jobqueue -d jobqueue -v ON_ERROR_STOP=1 -tAc "$1"; }
 log() { echo "$(date +%H:%M:%S)  $*" >&2; }
+source ops/env.sh
 now() { python3 -c 'import time; print(f"{time.time():.2f}")'; }
 metrics() { curl -sf "localhost:$APP_PORT/actuator/prometheus" | grep '^jobqueue_claim_query_seconds_bucket' | grep 'result="claimed"'; }
 
@@ -39,7 +40,7 @@ for _ in $(seq 1 90); do curl -sf "localhost:$APP_PORT/actuator/health" >/dev/nu
 sql "INSERT INTO jobs (type, payload) SELECT 'echo', jsonb_build_object('n', n) FROM generate_series(1, $BACKLOG) AS n" >/dev/null
 sql "VACUUM ANALYZE jobs" >/dev/null # its own statement: VACUUM can't run inside a transaction
 
-log "$(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m), $(docker info --format '{{.NCPU}} CPUs for Docker'); 1 app instance, pool of 10 connections"
+print_env "1 app instance, backlog of $BACKLOG echo jobs, ${WINDOW_SECONDS} s window per step after a ${WARMUP_SECONDS} s warm-up"
 printf '%8s %10s %9s %12s %12s   %s\n' workers completed "jobs/s" "claim p50" "claim p99" "CPU at midpoint (app / postgres)"
 for workers in $WORKER_STEPS; do
   JOBQUEUE_WORKER_ENABLED=true JOBQUEUE_WORKER_THREADS=$workers compose up -d app >/dev/null 2>&1

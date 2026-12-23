@@ -23,6 +23,7 @@ export APP_PORT=${BENCH_APP_PORT:-28080} PG_PORT=${BENCH_PG_PORT:-25432}
 compose() { docker compose "$@"; }
 sql() { compose exec -T postgres psql -U jobqueue -d jobqueue -v ON_ERROR_STOP=1 -tAc "$1"; }
 log() { echo "$(date +%H:%M:%S)  $*" >&2; }
+source ops/env.sh
 now() { python3 -c 'import time; print(f"{time.time():.2f}")'; }
 
 out=$(mktemp -d)
@@ -50,7 +51,7 @@ k6() { # $1 = virtual users, $2 = seconds
 log "warm-up: 10 clients for ${WARMUP_SECONDS}s (not reported)"
 k6 10 "$WARMUP_SECONDS"
 
-log "$(docker run --rm "$K6_IMAGE" version | head -1); $(sysctl -n machdep.cpu.brand_string 2>/dev/null || uname -m), $(docker info --format '{{.NCPU}} CPUs for Docker')"
+print_env "1 app instance, workers off, $(docker run --rm "$K6_IMAGE" version | head -1 | cut -d' ' -f1-2), ${DURATION_SECONDS} s per step after a ${WARMUP_SECONDS} s warm-up"
 printf '%8s %10s %10s %9s %9s %9s %9s %7s   %s\n' clients requests "rows" "jobs/s" "p50 ms" "p95 ms" "p99 ms" "errors" "CPU at midpoint (app / postgres / k6)"
 invalid=0
 for vus in $VUS_STEPS; do

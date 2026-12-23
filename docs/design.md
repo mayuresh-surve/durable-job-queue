@@ -65,7 +65,7 @@ FOR UPDATE SKIP LOCKED
 
 **Waking workers: LISTEN/NOTIFY plus a fallback poll.**
 - After an enqueue commits, the instance sends `NOTIFY jobs`, **at most once every 10 ms** (`jobqueue.notify.min-interval`) however many jobs arrived in between, as its own short statement. Sending it after the commit means no worker wakes for a job it cannot see yet, and a rolled-back enqueue sends nothing. Replay, the reaper and shutdown release ring the same way.
-  - It used to be a `NOTIFY` inside every enqueue transaction. Postgres lets only one transaction that sent a `NOTIFY` commit at a time, which capped enqueue at about 6,000 jobs/s with Postgres on one core (JQ-36). The cost: an idle worker can wake up to 10 ms later.
+  - It used to be a `NOTIFY` inside every enqueue transaction. Postgres lets only one transaction that sent a `NOTIFY` commit at a time, which capped enqueue at about 6,000 jobs/s (JQ-36, see [results](results.md)). The cost: an idle worker can wake up to 10 ms later.
 - **One listener connection per app instance**, kept outside the pool, wakes idle workers. The notify carries no payload; it is only a doorbell, and workers still claim with `SKIP LOCKED`.
 - Notifications are not durable (lost if the listener is disconnected) and do not fire when a scheduled or retried job becomes due. So every idle worker also **polls every 5 s**. That interval is how late a due retry can start.
 
