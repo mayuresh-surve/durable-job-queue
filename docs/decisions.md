@@ -50,7 +50,7 @@ Status: Accepted
 
 **Context:** With D-002, a crashed worker's job stays `running` until something notices. The lease length trades recovery speed against false expiries.
 
-**Decision:** Lease 30 s (configurable), renewed by a heartbeat from the worker every 5 s. A reaper in each app instance runs every 30 s and requeues expired jobs (or moves them to `dead` if out of attempts). The worker stops its handler at a local deadline of last renewal (measured from when the request was sent) + 25 s.
+**Decision:** Lease 30 s (configurable), renewed by a heartbeat from the worker every 5 s. A reaper in each app instance runs every 30 s and requeues expired jobs (or moves them to `dead` if out of attempts). A worker that cannot renew keeps running its handler; fencing drops its result if the job was taken over (2026-12-23: this replaces a planned local deadline, see design.md section 5).
 
 **Alternatives considered:**
 - **Longer lease (e.g. 120 s, the first draft):** tolerates long pauses, but a crashed job waits minutes before anyone retries it.
@@ -60,7 +60,7 @@ Status: Accepted
 
 **Trade-off:** Worst-case recovery after a crash is about 60 s (lease + reaper interval). Any pause longer than 30 s expires a live worker's lease and the job runs twice. At-least-once allows this, and fencing plus idempotent handlers contain it. Heartbeats cost 10 updates/s per instance at 50 workers.
 
-**Revisit when:** `jobs_fenced_total` rises (lease too short for real pauses), or recovery time after crashes in the chaos tests (JQ-32) is too slow for users.
+**Revisit when:** `jobqueue_fenced_total` rises (lease too short for real pauses), or recovery time after crashes in the chaos tests (JQ-32) is too slow for users.
 
 ---
 
@@ -90,7 +90,7 @@ Status: Accepted
 
 **Context:** With leases (D-003), a stalled worker A can lose its job to worker B, then wake up and try to complete or fail it. Checking `status = 'running'` is not enough, because B also made it `running`.
 
-**Decision:** Every claim writes a new random UUID to `claim_token`. Every worker write (heartbeat, complete, fail, release) is one statement: `UPDATE … WHERE id = ? AND claim_token = ? AND status = 'running'`. If 0 rows change, the worker drops the work, logs a WARN with job id, token and run length, and increments `jobs_fenced_total`.
+**Decision:** Every claim writes a new random UUID to `claim_token`. Every worker write (heartbeat, complete, fail, release) is one statement: `UPDATE … WHERE id = ? AND claim_token = ? AND status = 'running'`. If 0 rows change, the worker drops the work, logs a WARN with job id, token and run length, and increments `jobqueue_fenced_total`.
 
 **Alternatives considered:**
 - **Monotonic counter (e.g. reuse `attempts`):** also allows "is this claim older?" comparisons and saves a column. Rejected because we only ever need "is this still my claim?", which equality answers, and a UUID cannot collide with a value a bug or a replay reset (replay sets `attempts` to 0) might reproduce.

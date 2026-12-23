@@ -87,8 +87,9 @@ The final `UPDATE` picks its rows with `id = ANY(ARRAY(SELECT id FROM next))`, n
 - Reaper: one per app instance, every **30 s** (same as the lease), moves `running` jobs with an expired lease to `queued`, or to `dead` if out of attempts. Worst-case recovery after a crash is about lease + reaper interval = 60 s.
 - **Several reapers are safe** because each requeue is one `UPDATE … WHERE status = 'running' AND lease_expires_at < now()`. If two reapers hit the same row, the second waits for the first's row lock, then Postgres checks the `WHERE` again against the new row. The row is now `queued`, so 0 rows change.
 - If a heartbeat arrives after the reaper requeued the job, its token check fails. That is how the worker learns it lost the job.
-- If heartbeats fail, the worker retries them with its own backoff, but only until a local deadline: **last successful renewal + lease − one heartbeat interval** (25 s). At the deadline it cancels the handler (thread interrupt) and drops the work. A handler that ignores the interrupt is stopped by fencing: its `complete` is rejected.
-- The deadline is measured with the worker's own monotonic clock from when the renewal request was **sent**. The database sets the real expiry a little after that, so the worker's deadline is never later than the database's. (Measuring from when the response came back would be wrong: the worker would think it has the lease for a round-trip longer than it really does.)
+- **If heartbeats fail, the worker keeps trying and its handler keeps running** (decided 2026-12-23, JQ-40). If the lease expires meanwhile, another worker runs the same job at the same time. Fencing drops the first worker's result, and `SideEffects.once` keeps its writes to our database from happening twice.
+  - The first design cancelled the handler at a local deadline, last renewal + 25 s. It was never built and is dropped: a handler can ignore the interrupt, so it would shorten the overlap but not rule it out. The cost is wasted work, and external calls rely on idempotency keys.
+- **A database reply that takes over 20 s is given up on** (`jobqueue.db.reply-timeout-seconds`). Without that, a silent network cut leaves threads waiting for good: [failure-modes.md](failure-modes.md).
 
 ## 6. Fencing
 
@@ -97,7 +98,7 @@ The final `UPDATE` picks its rows with `id = ANY(ARRAY(SELECT id FROM next))`, n
   `UPDATE jobs SET … WHERE id = ? AND claim_token = ? AND status = 'running'`.
   If 0 rows changed, the worker has lost the job. It gets a conflict and the row is left unchanged.
 - The check and the write are one statement; reading first and writing second would race.
-- **When a worker's fenced write changes 0 rows,** it drops the work: no retry, and no exception into the poll loop. It writes a **WARN** log line with the job id, its own `claim_token` and how long the handler ran, and increments the counter `jobs_fenced_total`. Each increment means the job ran twice. A rising count says the lease is too short or handlers are stalling.
+- **When a worker's fenced write changes 0 rows,** it drops the work: no retry, and no exception into the poll loop. It writes a **WARN** log line with the job id, its own `claim_token` and how long the handler ran, and increments the counter `jobqueue_fenced_total`. Each increment means the job was taken away while its handler ran, so it may have run more than once. A rising count says the lease is too short or handlers are stalling.
 - The five fenced writes are heartbeat, complete, fail, dead-letter and release (shutdown). The reaper and replay take no token: they don't act for a claim, and their own `WHERE` (`running` with an expired lease; `dead`) is their guard.
 - `id` stays in the `WHERE` next to the token because it is the primary key (one index lookup); `claim_token` has no index. `status = 'running'` stays because the token remains on a finished row: without it, a late `fail()` from the same worker could requeue a completed job.
 - **A lease that expired but was not reaped yet is still honoured** (decided 2026-12-20): the token proves ownership, the lease only decides when the reaper may take the job away. No one else can hold the job until the reaper moves it, and that changes the token. Rejecting it would throw away finished work and cause a needless second run.
@@ -180,6 +181,6 @@ Questions raised against this draft. Each needs a written answer or a change abo
 4. **Idle polling.** With 50 workers per instance and an empty queue, how often does each worker poll? A tight loop is 50 queries per interval for nothing. Fixed interval, backoff when empty, or `LISTEN/NOTIFY`?
    **Answer:** `LISTEN/NOTIFY`, one listener per instance, 5 s fallback poll (section 4).
 5. **Stale worker response.** A fenced write that changes 0 rows: what does the worker do and log? Over HTTP it is a 409; inside the worker it is just a failed update.
-   **Answer:** drop the work, WARN log with job id, token and run length, increment `jobs_fenced_total` (section 6).
+   **Answer:** drop the work, WARN log with job id, token and run length, increment `jobqueue_fenced_total` (section 6).
 6. **Deadline margin.** The worker gives up at last renewal + 25 s. Is one heartbeat interval enough margin, given that a slow database round-trip also eats into it?
-   **Answer:** keep 5 s. A handler that takes longer to stop overlaps with the next worker and runs twice. That is accepted: fencing blocks its database write and handler idempotency blocks a second side effect.
+   **Answer (superseded 2026-12-23: there is no deadline, section 5):** keep 5 s. A handler that takes longer to stop overlaps with the next worker and runs twice. That is accepted: fencing blocks its database write and handler idempotency blocks a second side effect.
