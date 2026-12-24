@@ -127,6 +127,8 @@ The final `UPDATE` picks its rows with `id = ANY(ARRAY(SELECT id FROM next))`, n
 
 ## 10. Cleanup
 
+**Not built yet** (JQ-46): today nothing is deleted. Reasons in [D-012](decisions.md).
+
 - `completed` jobs kept **1 day**, `dead` jobs kept **7 days** (for replay), then deleted.
 - A scheduled job runs **hourly** and deletes in batches, so each run stays small and vacuum keeps up.
 - Because a key lasts as long as its row, the idempotency window is **1 day after completion**. A client that retries an enqueue later than that creates a new job.

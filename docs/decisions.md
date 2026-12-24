@@ -19,7 +19,7 @@ Status: Accepted
 
 **Trade-off:** Throughput is bounded by one Postgres primary, and every job is several row writes (insert, claim, heartbeats, complete), so dead tuples and vacuum become the limit at high volume. Library callers are coupled to our schema.
 
-**Revisit when:** JQ-36 / JQ-37 show the needed rate is near the measured ceiling, or we need replay of history, fan-out to many consumers, or ordered streams.
+**Revisit when:** the sustained rate reaches half the claim ceiling measured on the real server, or we need replay of history, fan-out to many consumers, or ordered streams. On the test laptop one instance peaked at about 6,200 claims/s and 13,400 enqueues/s ([results](results.md)), so half is about 3,000 jobs/s. The other half is headroom for spikes and for draining a backlog, and it leaves time to migrate before anything breaks.
 
 ---
 
@@ -100,3 +100,135 @@ Status: Accepted
 **Trade-off:** Fencing protects the jobs row only. A's external side effects (a charge, an email) may already have happened, so handlers must still be idempotent. One extra uuid column and one more condition on every write.
 
 **Revisit when:** we need to order claims (e.g. to tell which of two writers is newer for external systems). Then a monotonic token becomes necessary.
+
+---
+
+## D-006: Wake workers with `NOTIFY` after commit, at most every 10 ms, plus a 5 s poll
+Date: 2026-12-19, changed 2026-12-22
+Status: Accepted
+
+**Context:** Idle workers should start a new job quickly without querying an empty table in a tight loop.
+
+**Decision:** After an enqueue commits, the instance sends `NOTIFY jobs`, at most once per 10 ms however many jobs arrived. One listener connection per instance, outside the pool, wakes idle workers. Every idle worker also polls every 5 s. The notification only says "look now"; workers still claim with `SKIP LOCKED`.
+
+**Alternatives considered:**
+- **Polling only:** simplest, but a short interval costs constant queries (50 workers per instance) and a long one delays every job.
+- **`NOTIFY` only:** notifications are lost while the listener is disconnected, and nothing fires when a scheduled job or a retry becomes due.
+- **`NOTIFY` inside the enqueue transaction (the first version):** no gap between commit and wake-up, but Postgres lets only one transaction that sent a `NOTIFY` commit at a time. That capped enqueue at about 6,000 jobs/s; moving it out raised the peak to about 13,400.
+
+**Trade-off:** An idle worker can wake up to 10 ms later. If the notification is lost, or the app dies between the commit and the `NOTIFY`, the job waits for a poll, up to 5 s. The same goes for a retry that becomes due. Each instance holds one extra connection.
+
+**Revisit when:** scheduled jobs or retries must start less than 5 s late, or Postgres sits behind a transaction-mode connection pooler, which does not support `LISTEN`.
+
+---
+
+## D-007: Idempotent enqueue: unique `(type, key)`, and 409 if the payload differs
+Date: 2026-12-16
+Status: Accepted
+
+**Context:** A client that loses the reply to `POST /jobs` cannot tell whether the job was stored, so it must be able to send the request again safely.
+
+**Decision:** The client may send an idempotency key. A unique index on `(type, idempotency_key)` and `INSERT … ON CONFLICT DO NOTHING` make a repeat return the existing job. We also store a hash of the payload: the same key with a different payload gets a 409.
+
+**Alternatives considered:**
+- **Look for the key, then insert:** races. Two requests can both find nothing and both insert.
+- **Key unique across all job types:** two unrelated job types using the same order id as their key would collide.
+- **Return the existing job even if the payload differs:** hides a client bug. The caller believes its new payload was accepted when it was dropped.
+
+**Trade-off:** One more unique index to maintain on every insert, and a hash per enqueue. Without a key there is no protection. A key lasts only as long as its job row (D-012).
+
+**Revisit when:** clients need a key to outlive its job row. Then keys need their own table.
+
+---
+
+## D-008: At-least-once delivery, with `SideEffects.once` for effects in our database
+Date: 2026-12-20
+Status: Accepted
+
+**Context:** A worker that goes quiet cannot be told apart from one that died, so a job may run twice (D-003). Fencing (D-005) protects the job's row, not what the handler did.
+
+**Decision:** Promise at-least-once and require idempotent handlers. `SideEffects.once(jobId, name, effect)` inserts a marker row and runs the effect in one transaction, so a second run skips it. For external calls, the handler passes a key built from the job id to the provider.
+
+**Alternatives considered:**
+- **Promise exactly-once:** not possible for external effects. The worker can die after the email is sent and before that is recorded.
+- **At-most-once (never rerun):** no duplicates, but a crash loses the job.
+- **Check for the effect, then do it:** races. Two runs can both check, both find nothing and both act.
+
+**Trade-off:** Handler authors must use the helper or a provider key; nothing forces them to. The effect holds a transaction and a pool connection while it runs, so it must be a short database write and not a network call, for the reasons in D-002. Every effect adds a marker row.
+
+**Revisit when:** many handlers call external systems that accept no idempotency key.
+
+---
+
+## D-009: Priorities in two tiers, with a 5 min wait limit
+Date: 2026-12-20
+Status: Accepted
+
+**Context:** Urgent jobs should go first, but a steady stream of them must not block old low-priority jobs forever.
+
+**Decision:** A claim first takes jobs that have been due for more than 5 min, oldest first. It fills the rest of the batch by `priority DESC, run_at`. Each tier has its own partial index.
+
+**Alternatives considered:**
+- **Strict priority:** one simple `ORDER BY`, but low-priority jobs can starve.
+- **A score that rises with age:** smoother, but it depends on the current time, so no index can serve it and every claim would sort all due jobs.
+- **Reserve a share of claims for each tier:** high priority keeps moving under overload, but old jobs lose their wait limit and the claim gets more complex.
+
+**Trade-off:** Priority helps with short spikes, not sustained overload. Once the queue is more than 5 min behind, the overdue jobs go first and **urgent jobs wait behind them**. That is accepted: such a queue needs more workers, and the oldest-job alert (over 2 min for 1 min) fires before the limit is reached. The second index adds work to every write that changes it.
+
+**Revisit when:** urgent jobs must keep moving during a long backlog. Then reserve them a share of the claims, or give them their own workers.
+
+---
+
+## D-010: 50 workers per instance on a pool of 10 connections
+Date: 2026-12-16, confirmed by measurement 2026-12-23
+Status: Accepted
+
+**Context:** The handler runs outside any transaction (D-002), so a worker needs a connection only briefly, to claim, renew and finish.
+
+**Decision:** 50 workers per instance, one job each, sharing 10 connections. The worker count sets how many jobs run at once; the pool limits the load on Postgres.
+
+**Alternatives considered:**
+- **10 workers, where the claim benchmark levels off:** those jobs do no work. Real handlers mostly wait on I/O: with 100 ms jobs, 10 workers can do at most 100 jobs/s per instance and 50 can do 500.
+- **50 connections:** no waiting for the pool, but every instance then takes 50 Postgres connections, and more active connections than CPU cores need not add throughput. Not measured.
+- **Claim a batch per worker:** fewer claim queries, but claimed jobs would sit waiting while their leases run down.
+
+**Trade-off:** For very short jobs the extra workers only queue for connections: claim p99 grew from 2.3 ms at 10 workers to 21.6 ms at 50, with no gain in throughput. Heartbeats share the pool, so a full pool can delay a renewal.
+
+**Revisit when:** jobs are mostly shorter than a few milliseconds (use fewer workers), handlers are CPU-bound (match the cores), or heartbeats wait for connections.
+
+---
+
+## D-011: Give up on a database reply after 20 s; let a cut-off handler finish
+Date: 2026-12-23
+Status: Accepted
+
+**Context:** When the network goes silent (no reset, no error), a thread waiting for a reply waits forever. In a manual test, an instance stayed up but completed no jobs after the network came back ([failure-modes](failure-modes.md)).
+
+**Decision:** Set a 20 s socket timeout on every database connection, below the 30 s lease. The listener also checks its connection whenever it has heard nothing for 5 s. A worker that cannot renew its lease does not stop its handler; fencing drops the late result.
+
+**Alternatives considered:**
+- **TCP keepalive:** catches dead connections without limiting slow queries, but Linux waits 2 hours by default before the first probe, and changing that means tuning every host.
+- **Stop the handler at last renewal + 25 s (the first design):** a handler can ignore the interrupt, so this shortens the overlap but cannot rule it out. Fencing and idempotency are needed anyway.
+
+**Trade-off:** Any statement over 20 s is cut off, including a slow Flyway migration. A cut-off worker wastes work, and its job can run in two places at once.
+
+**Revisit when:** a migration needs more than 20 s (raise the limit for that deploy), or `jobqueue_fenced_total` shows that overlapping runs are common.
+
+---
+
+## D-012: Delete completed jobs after 1 day and dead jobs after 7
+Date: 2026-12-16
+Status: Accepted, **not built yet** (JQ-46)
+
+**Context:** Every job leaves a row behind. At millions of jobs a day the table, its indexes and the vacuum work keep growing.
+
+**Decision:** An hourly job deletes `completed` jobs after 1 day and `dead` jobs after 7, in small batches. Dead jobs stay longer so that someone has time to look into them and replay them.
+
+**Alternatives considered:**
+- **Keep everything:** full history and keys that never expire, but the table grows without limit.
+- **Delete a job when it completes:** smallest table, but the status API could not report success, and a repeated idempotency key would create a second job.
+- **Partition by day and drop old partitions:** much cheaper than deleting rows, but a unique index must include the partition key, so `(type, idempotency_key)` could no longer be unique across the whole table.
+
+**Trade-off:** A client that repeats an enqueue more than 1 day after the job completed creates a new job. Dead jobs not replayed within 7 days are gone. **Until JQ-46 is done, nothing is deleted:** the table keeps growing and keys do not expire.
+
+**Revisit when:** the hourly deletes cannot keep up or vacuum falls behind. Then partition, and move idempotency keys to their own table.
