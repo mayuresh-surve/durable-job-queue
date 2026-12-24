@@ -7,12 +7,16 @@ spring:
     password: ${DB_PASSWORD:jobqueue}
     hikari:
       maximum-pool-size: 10   # design.md §11
+      data-source-properties:
+        socketTimeout: ${jobqueue.db.reply-timeout-seconds}
   mvc:
     problemdetails:
       enabled: true   # error responses use the RFC 9457 JSON format
 
 jobqueue:
   lease: 30s   # design.md §5
+  db:
+    reply-timeout-seconds: 20   # give up on a reply after this, or a silent network cut hangs the thread for good (failure-modes.md). Under the lease. Also cuts off slow migrations.
   worker:
     enabled: true
     threads: 50          # design.md §11

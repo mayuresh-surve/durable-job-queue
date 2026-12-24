@@ -44,7 +44,7 @@ flowchart TB
 
 `NOTIFY` only wakes idle workers sooner; they also poll every 5 s, so a missed one costs time, not jobs.
 
-More detail: [design](docs/design.md) · [decisions and trade-offs](docs/decisions.md) · [results](docs/results.md) · [what fencing does and doesn't protect](docs/break-it-fencing.md)
+More detail: [design](docs/design.md) · [decisions and trade-offs](docs/decisions.md) · [results](docs/results.md) · [what happens when things fail](docs/failure-modes.md) · [what fencing does and doesn't protect](docs/break-it-fencing.md)
 
 ## Run it
 
@@ -118,11 +118,12 @@ Queue metrics are at `http://localhost:8080/actuator/prometheus`:
 | `jobqueue_oldest_job_age_seconds` | how long the longest-waiting due job has been due |
 | `jobqueue_dead_jobs` | jobs in the dead-letter state |
 | `jobqueue_retries_total{reason}` | requeues for another attempt: `handler_failure` or `lease_expired` |
+| `jobqueue_fenced_total` | outcomes dropped because the job was no longer this worker's: it was reaped or claimed by another worker |
 | `jobqueue_claim_latency_seconds{type}` | histogram: from when a job became due until a worker claimed it |
 | `jobqueue_claim_query_seconds{result}` | histogram: how long a claim took, including the wait for a pooled connection; `result` is `claimed`, `empty` or `error` |
 | `jobqueue_processing_latency_seconds{type,outcome}` | histogram: how long the handler ran; `outcome` is `success` or `failure` |
 
-The three gauges are read from the database every 10 s and describe the whole queue, so every instance reports the same value: aggregate them with `max()`, not `sum()`. The retry counter is per instance: use `sum(rate(...))`.
+The three gauges are read from the database every 10 s and describe the whole queue, so every instance reports the same value: aggregate them with `max()`, not `sum()`. The two counters are per instance: use `sum(rate(...))`.
 
 **Dashboard:** open `http://localhost:3000`. Grafana starts with the Prometheus data source and the *Job queue* dashboard already set up (queue depth, oldest job age, dead jobs, throughput, and processing, claim and claim-query latency), and shows it as the home page, read-only, with no login. The dashboard lives in `ops/grafana/dashboards/jobqueue.json`: edit it there, since changes made in the UI are not saved.
 

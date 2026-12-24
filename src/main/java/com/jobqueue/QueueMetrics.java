@@ -21,6 +21,7 @@ class QueueMetrics {
     static final String OLDEST_JOB_AGE = "jobqueue.oldest.job.age";
     static final String DEAD_JOBS = "jobqueue.dead.jobs";
     static final String RETRIES = "jobqueue.retries";
+    static final String FENCED = "jobqueue.fenced";                         // JQ-40, recorded by Worker
     static final String CLAIM_LATENCY = "jobqueue.claim.latency";           // JQ-28, recorded by Worker
     static final String CLAIM_QUERY = "jobqueue.claim.query";               // JQ-28, recorded by Worker
     static final String PROCESSING_LATENCY = "jobqueue.processing.latency"; // JQ-28, recorded by Worker
