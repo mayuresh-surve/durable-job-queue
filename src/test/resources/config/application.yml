@@ -1,8 +1,10 @@
 # Loaded on top of src/main/resources/application.yml in tests (config/ wins), changing only these keys.
-# Background workers and the reaper would change rows that other tests insert and check,
+# Background workers, the reaper and cleanup would change rows that other tests insert and check,
 # so they are off unless a test turns them on.
 jobqueue:
   worker:
     enabled: false
   reaper:
+    enabled: false
+  cleanup:
     enabled: false

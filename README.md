@@ -87,16 +87,17 @@ Then open the [Grafana dashboard](http://localhost:3000) (no login). To stop eve
 | Request | What it does |
 |---|---|
 | `POST /jobs` | enqueue: `type` and `payload` (a JSON object), optional `runAt` (ISO-8601 with an offset) and `priority` (-100 to 100, higher first). With an `Idempotency-Key` header, repeating a request returns the same job, and a different payload under that key gets a 409 |
-| `GET /jobs/{id}` | status, attempts and last error |
+| `GET /jobs/{id}` | status, attempts and last error; 404 once the job has been cleaned up |
 | `GET /jobs/dead` | dead-letter list, latest first (`?limit=`, default 50) |
 | `POST /jobs/{id}/replay` | put a dead job back in the queue with fresh attempts |
+
+Completed jobs are deleted after 1 day and dead jobs after 7 ([cleanup](docs/design.md#10-cleanup)). After that, their idempotency key can create a new job.
 
 To add a job type, make a Spring bean that implements [`JobHandler`](src/main/java/com/jobqueue/JobHandler.java); the samples are [`echo`](src/main/java/com/jobqueue/EchoHandler.java) and [`sleep`](src/main/java/com/jobqueue/SleepHandler.java).
 
 ### Not production-ready yet
 
 - No endpoint has authentication, including replay.
-- Finished jobs are never deleted, so the table keeps growing. The [design](docs/design.md#10-cleanup) describes a cleanup job that isn't built.
 
 ## Tests and coverage
 
