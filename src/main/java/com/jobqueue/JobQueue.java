@@ -206,7 +206,10 @@ public class JobQueue {
                         SELECT id, status, payload_hash = %s AS same_payload
                         FROM jobs WHERE type = :type AND idempotency_key = :key""".formatted(PAYLOAD_HASH))
                 .param("type", type).param("payload", json).param("key", idempotencyKey)
-                .query(Existing.class).single();
+                .query(Existing.class).optional().orElse(null);
+        if (existing == null) { // cleanup deleted it between the two statements, so the key is free again
+            return enqueue(type, payload, idempotencyKey, runAt, priority);
+        }
         if (!existing.samePayload()) {
             throw new IdempotencyKeyConflictException();
         }
@@ -239,6 +242,31 @@ public class JobQueue {
             notifier.jobsAdded(); // wake idle workers for the requeued jobs
         }
         return moved;
+    }
+
+    /** Deletes up to {@code limit} jobs that completed longer than {@code age} ago, oldest first. Returns how many. */
+    public int deleteCompleted(Duration age, int limit) {
+        return deleteFinished("completed", "completed_at", age, limit);
+    }
+
+    /** Deletes up to {@code limit} jobs that went dead longer than {@code age} ago, oldest first. Returns how many. */
+    public int deleteDead(Duration age, int limit) {
+        return deleteFinished("dead", "updated_at", age, limit); // nothing updates a dead job except replay, which makes it queued
+    }
+
+    // SKIP LOCKED: several instances clean different rows, and a dead job being replayed right now is left alone.
+    // The status is literal, not a parameter, so the planner can use the partial index. Markers in job_side_effects cascade.
+    private int deleteFinished(String status, String finishedAt, Duration age, int limit) {
+        return jdbc.sql("""
+                        DELETE FROM jobs WHERE id = ANY(ARRAY(
+                            SELECT id FROM jobs
+                            WHERE status = '%1$s' AND %2$s < now() - :ageMillis * interval '1 millisecond'
+                            ORDER BY %2$s
+                            LIMIT :limit
+                            FOR UPDATE SKIP LOCKED))""".formatted(status, finishedAt))
+                .param("ageMillis", age.toMillis())
+                .param("limit", limit)
+                .update();
     }
 
     // Fencing (design.md §6): the five worker writes below each match id (primary key: one index lookup)

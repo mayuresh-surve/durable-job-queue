@@ -5,7 +5,7 @@ import org.springframework.boot.autoconfigure.SpringBootApplication;
 import org.springframework.scheduling.annotation.EnableScheduling;
 
 @SpringBootApplication
-@EnableScheduling // runs the Reaper
+@EnableScheduling // runs the Reaper, Cleanup and QueueMetrics
 public class JobQueueApplication {
 
     public static void main(String[] args) {

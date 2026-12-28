@@ -217,8 +217,8 @@ Status: Accepted
 ---
 
 ## D-012: Delete completed jobs after 1 day and dead jobs after 7
-Date: 2026-12-16
-Status: Accepted, **not built yet** (JQ-46)
+Date: 2026-12-16, built 2026-12-28 (JQ-46)
+Status: Accepted
 
 **Context:** Every job leaves a row behind. At millions of jobs a day the table, its indexes and the vacuum work keep growing.
 
@@ -229,6 +229,6 @@ Status: Accepted, **not built yet** (JQ-46)
 - **Delete a job when it completes:** smallest table, but the status API could not report success, and a repeated idempotency key would create a second job.
 - **Partition by day and drop old partitions:** much cheaper than deleting rows, but a unique index must include the partition key, so `(type, idempotency_key)` could no longer be unique across the whole table.
 
-**Trade-off:** A client that repeats an enqueue more than 1 day after the job completed creates a new job. Dead jobs not replayed within 7 days are gone. **Until JQ-46 is done, nothing is deleted:** the table keeps growing and keys do not expire.
+**Trade-off:** A client that repeats an enqueue more than 1 day after the job completed creates a new job. Dead jobs not replayed within 7 days are gone. `GET /jobs/{id}` returns 404 once a job is deleted. Finding old completed jobs needs one more index, which every completion has to update.
 
 **Revisit when:** the hourly deletes cannot keep up or vacuum falls behind. Then partition, and move idempotency keys to their own table.

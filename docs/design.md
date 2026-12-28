@@ -127,10 +127,13 @@ The final `UPDATE` picks its rows with `id = ANY(ARRAY(SELECT id FROM next))`, n
 
 ## 10. Cleanup
 
-**Not built yet** (JQ-46): today nothing is deleted. Reasons in [D-012](decisions.md).
-
 - `completed` jobs kept **1 day**, `dead` jobs kept **7 days** (for replay), then deleted.
-- A scheduled job runs **hourly** and deletes in batches, so each run stays small and vacuum keeps up.
+- Each app instance runs it at startup and then **hourly** (`jobqueue.cleanup.*`), deleting in batches of 1,000, each its own short transaction, until nothing old is left. Reasons in [D-012](decisions.md).
+- **Several instances are safe:** each batch locks its rows with `SKIP LOCKED`, so they delete different ones. A dead job that is being replayed at that moment is skipped too.
+- Dead jobs are aged by `updated_at`: only replay changes a dead job, and it makes it `queued`.
+- Deleting a job also deletes its `job_side_effects` markers (cascade).
+- **Enqueue can meet a deletion:** it finds the key taken, then the row is gone when it reads it. It then enqueues again, since the key is free.
+- The reaper, the metrics refresh and cleanup each have their own scheduler thread. Spring's default is one thread for all, so a long cleanup would have held up the reaper.
 - Because a key lasts as long as its row, the idempotency window is **1 day after completion**. A client that retries an enqueue later than that creates a new job.
 
 ## 11. Workers and connections
@@ -165,6 +168,7 @@ Indexes:
 - unique `(type, idempotency_key)`
 - partial `(run_at) WHERE status = 'queued'` for the claim
 - partial `(lease_expires_at) WHERE status = 'running'` for the reaper
+- partial `(completed_at) WHERE status = 'completed'` for cleanup
 
 ## 13. Out of scope for v1
 
